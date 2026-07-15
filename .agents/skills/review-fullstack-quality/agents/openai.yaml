@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fullstack Quality Reviewer"
+  short_description: "Frontend and backend quality review checklist"
+  default_prompt: "Use $review-fullstack-quality to review ProcessMap frontend and backend changes for correctness, security, accessibility, tests, and maintainability."

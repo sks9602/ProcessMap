@@ -1,0 +1,4 @@
+interface:
+  display_name: "MyBatis Backend Builder"
+  short_description: "Spring Boot MyBatis layered backend rules"
+  default_prompt: "Use $build-mybatis-backend to implement a Spring Boot backend feature with Controller, Service, ServiceImpl, Mapper, and XML SQL layers."

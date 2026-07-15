@@ -1,0 +1,4 @@
+interface:
+  display_name: "MariaDB MyBatis SQL Writer"
+  short_description: "MariaDB DDL and MyBatis XML SQL rules"
+  default_prompt: "Use $write-mariadb-mybatis-sql to create MariaDB DDL and MyBatis XML SQL that follows the ProcessMap naming, alias, condition, and comment conventions."

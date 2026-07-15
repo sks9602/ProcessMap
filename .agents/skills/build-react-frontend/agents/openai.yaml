@@ -1,0 +1,4 @@
+interface:
+  display_name: "React Frontend Builder"
+  short_description: "React TypeScript SVG frontend development rules"
+  default_prompt: "Use $build-react-frontend to implement a React TypeScript ProcessMap feature with the project comment, state, accessibility, and test conventions."
