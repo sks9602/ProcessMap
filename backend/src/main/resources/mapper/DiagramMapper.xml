@@ -1,0 +1,193 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.processmap.workspace.mapper.DiagramMapper">
+  <!-- Process Map 생성 삭제 순서변경 직렬화를 위한 프로젝트 행 잠금 -->
+  <select id="selectProjectIdForUpdate" resultType="string">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectProjectIdForUpdate */ PP.PROJECT_ID
+      FROM PROJECT PP
+     WHERE 1 = 1 AND PP.PROJECT_ID=#{projectId} AND PP.VERSN=1.00000
+       FOR UPDATE
+  </select>
+  <sql id="mapColumns">PM.PROCESS_MAP_ID, PM.PROJECT_ID, PM.PROCESS_MAP_KEY, PM.PROCESS_MAP_NAME, PM.DESCRIPTION, PM.PHASE_HEIGHT, PM.HIDE_PROCESS_IDS_YN, PM.SHOW_PHASE_SEPARATORS_YN, PM.PAPER_SIZE_CODE, PM.MAP_NAME_X, PM.MAP_NAME_Y, PM.MAP_NAME_WIDTH, PM.MAP_NAME_HEIGHT, PM.MAP_NAME_FONT_FAMILY, PM.MAP_NAME_FONT_SIZE, PM.MAP_NAME_FONT_WEIGHT, PM.MAP_NAME_FONT_STYLE, PM.MAP_NAME_TEXT_COLOR, PM.MAP_NAME_BACKGROUND_COLOR, PM.MAP_NAME_BORDER_COLOR, PM.MAP_NAME_BORDER_WIDTH, PM.MAP_NAME_BORDER_STYLE_CODE, PM.MAP_NAME_BORDER_RADIUS, PM.DISPLAY_ORDER, PM.VERSION_NO, PM.CREATED_AT, PM.UPDATED_AT</sql>
+  <!-- 프로젝트 Process Map 목록 조회 -->
+  <select id="selectMaps" resultType="com.processmap.workspace.domain.DiagramRecords$MapRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectMaps */ <include refid="mapColumns"/>
+      FROM PRCM_PROCESS_MAP PM WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} ORDER BY PM.DISPLAY_ORDER
+  </select>
+  <!-- 프로젝트 경로 Process Map 단건 조회 -->
+  <select id="selectMap" resultType="com.processmap.workspace.domain.DiagramRecords$MapRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectMap */ <include refid="mapColumns"/>
+      FROM PRCM_PROCESS_MAP PM WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_ID=#{processMapId}
+  </select>
+  <!-- 프로젝트 경로와 frontend key로 Process Map 단건 조회 -->
+  <select id="selectMapByKey" resultType="com.processmap.workspace.domain.DiagramRecords$MapRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectMapByKey */ <include refid="mapColumns"/>
+      FROM PRCM_PROCESS_MAP PM WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_KEY=#{mapKey}
+  </select>
+  <!-- Process Map 메타데이터 등록 -->
+  <insert id="insertMap">
+    INSERT /* com.processmap.workspace.mapper.DiagramMapper.insertMap */ INTO PRCM_PROCESS_MAP
+      (PROJECT_ID, PROCESS_MAP_KEY, PROCESS_MAP_NAME, DESCRIPTION, PHASE_HEIGHT, HIDE_PROCESS_IDS_YN,
+       SHOW_PHASE_SEPARATORS_YN, PAPER_SIZE_CODE, MAP_NAME_X, MAP_NAME_Y, MAP_NAME_WIDTH, MAP_NAME_HEIGHT,
+       MAP_NAME_FONT_FAMILY, MAP_NAME_FONT_SIZE, MAP_NAME_FONT_WEIGHT, MAP_NAME_FONT_STYLE,
+       MAP_NAME_TEXT_COLOR, MAP_NAME_BACKGROUND_COLOR, MAP_NAME_BORDER_COLOR, MAP_NAME_BORDER_WIDTH,
+       MAP_NAME_BORDER_STYLE_CODE, MAP_NAME_BORDER_RADIUS, DISPLAY_ORDER, VERSION_NO, CREATED_BY, UPDATED_BY)
+    VALUES (#{projectId}, #{map.processMapKey}, #{map.processMapName}, #{map.description}, #{map.phaseHeight},
+       #{map.hideProcessIdsYn}, #{map.showPhaseSeparatorsYn}, #{map.paperSizeCode},
+       #{map.mapNameX}, #{map.mapNameY}, #{map.mapNameWidth}, #{map.mapNameHeight},
+       #{map.mapNameFontFamily}, #{map.mapNameFontSize}, #{map.mapNameFontWeight}, #{map.mapNameFontStyle},
+       #{map.mapNameTextColor}, #{map.mapNameBackgroundColor}, #{map.mapNameBorderColor}, #{map.mapNameBorderWidth},
+       #{map.mapNameBorderStyleCode}, #{map.mapNameBorderRadius}, #{map.displayOrder}, 0, #{userId}, #{userId})
+  </insert>
+  <!-- 프로젝트 키로 Process Map 식별자 조회 -->
+  <select id="selectMapIdByKey" resultType="long">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectMapIdByKey */ PM.PROCESS_MAP_ID FROM PRCM_PROCESS_MAP PM
+     WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_KEY=#{mapKey}
+  </select>
+  <!-- Process Map 메타데이터 낙관적 수정 -->
+  <update id="updateMap">
+    UPDATE /* com.processmap.workspace.mapper.DiagramMapper.updateMap */ PRCM_PROCESS_MAP PM
+       SET PM.PROCESS_MAP_KEY=#{map.processMapKey}, PM.PROCESS_MAP_NAME=#{map.processMapName}, PM.DESCRIPTION=#{map.description},
+           PM.PHASE_HEIGHT=#{map.phaseHeight}, PM.HIDE_PROCESS_IDS_YN=#{map.hideProcessIdsYn},
+           PM.SHOW_PHASE_SEPARATORS_YN=#{map.showPhaseSeparatorsYn}, PM.PAPER_SIZE_CODE=#{map.paperSizeCode},
+           PM.MAP_NAME_X=#{map.mapNameX}, PM.MAP_NAME_Y=#{map.mapNameY},
+           PM.MAP_NAME_WIDTH=#{map.mapNameWidth}, PM.MAP_NAME_HEIGHT=#{map.mapNameHeight},
+           PM.MAP_NAME_FONT_FAMILY=#{map.mapNameFontFamily}, PM.MAP_NAME_FONT_SIZE=#{map.mapNameFontSize},
+           PM.MAP_NAME_FONT_WEIGHT=#{map.mapNameFontWeight}, PM.MAP_NAME_FONT_STYLE=#{map.mapNameFontStyle},
+           PM.MAP_NAME_TEXT_COLOR=#{map.mapNameTextColor}, PM.MAP_NAME_BACKGROUND_COLOR=#{map.mapNameBackgroundColor},
+           PM.MAP_NAME_BORDER_COLOR=#{map.mapNameBorderColor}, PM.MAP_NAME_BORDER_WIDTH=#{map.mapNameBorderWidth},
+           PM.MAP_NAME_BORDER_STYLE_CODE=#{map.mapNameBorderStyleCode}, PM.MAP_NAME_BORDER_RADIUS=#{map.mapNameBorderRadius},
+           PM.VERSION_NO=PM.VERSION_NO+1, PM.UPDATED_AT=UTC_TIMESTAMP(6), PM.UPDATED_BY=#{userId}
+     WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_ID=#{processMapId} AND PM.VERSION_NO=#{version}
+  </update>
+  <!-- 프로젝트 Process Map 개수 조회 -->
+  <select id="countMaps" resultType="int">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.countMaps */ COUNT(PM.PROCESS_MAP_ID)
+      FROM PRCM_PROCESS_MAP PM WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId}
+  </select>
+  <!-- 프로젝트 Process Map 단건 삭제 -->
+  <delete id="deleteMap">
+    DELETE PM FROM PRCM_PROCESS_MAP PM WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_KEY=#{mapKey}
+  </delete>
+  <!-- Process Map 순서 unique 충돌 방지 임시 offset 적용 -->
+  <update id="offsetMapOrders">
+    UPDATE /* com.processmap.workspace.mapper.DiagramMapper.offsetMapOrders */ PRCM_PROCESS_MAP PM
+       SET PM.DISPLAY_ORDER=PM.DISPLAY_ORDER+100000 WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId}
+  </update>
+  <!-- Process Map 개별 표시 순서 수정 -->
+  <update id="updateMapOrder">
+    UPDATE /* com.processmap.workspace.mapper.DiagramMapper.updateMapOrder */ PRCM_PROCESS_MAP PM
+       SET PM.DISPLAY_ORDER=#{displayOrder}, PM.UPDATED_BY=#{userId}
+     WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_KEY=#{mapKey}
+  </update>
+  <!-- Process Map 역할 목록 조회 -->
+  <select id="selectRoles" resultType="com.processmap.workspace.domain.DiagramRecords$RoleRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectRoles */ PR.ROLE_KEY, PR.ROLE_NAME, PR.ROLE_HEIGHT, PR.SIZE_ADJUSTED_YN,
+           PR.DISPLAY_ORDER, PR.COLOR, PR.TEXT_COLOR, PPR.ROLE_KEY AS PARENT_ROLE_KEY
+      FROM PRCM_PROCESS_ROLE PR LEFT JOIN PRCM_PROCESS_ROLE PPR ON PPR.PROCESS_ROLE_ID=PR.PARENT_ROLE_ID
+     WHERE 1 = 1 AND PR.PROCESS_MAP_ID=#{processMapId} ORDER BY PR.DISPLAY_ORDER
+  </select>
+  <!-- Process Map phase 목록 조회 -->
+  <select id="selectPhases" resultType="com.processmap.workspace.domain.DiagramRecords$PhaseRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectPhases */ PF.PHASE_KEY, PF.PHASE_NAME, PF.PHASE_WIDTH, PF.PHASE_HEIGHT,
+           PF.SIZE_ADJUSTED_YN, PF.DISPLAY_ORDER, PF.DESCRIPTION, PF.COLOR, PPF.PHASE_KEY AS PARENT_PHASE_KEY
+      FROM PRCM_PROCESS_PHASE PF LEFT JOIN PRCM_PROCESS_PHASE PPF ON PPF.PROCESS_PHASE_ID=PF.PARENT_PHASE_ID
+     WHERE 1 = 1 AND PF.PROCESS_MAP_ID=#{processMapId} ORDER BY PF.DISPLAY_ORDER
+  </select>
+  <!-- Process Map Object 목록 조회 -->
+  <select id="selectNodes" resultType="com.processmap.workspace.domain.DiagramRecords$NodeRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectNodes */ PN.NODE_KEY, PN.NODE_TYPE_CODE, PPN.NODE_KEY AS PARENT_NODE_KEY,
+           PN.POSITION_X AS X, PN.POSITION_Y AS Y, PN.NODE_WIDTH AS WIDTH, PN.NODE_HEIGHT AS HEIGHT, PN.NODE_LABEL AS LABEL,
+           PN.PROCESS_ID, PN.DESCRIPTION, PN.TARGET_URL AS URL, PN.BORDER_COLOR, PN.BACKGROUND_COLOR, PN.FILL_OPACITY,
+           PN.TEXT_COLOR, PN.BORDER_STYLE_CODE, PN.BORDER_WIDTH, PN.HELP_VISIBLE_YN, PN.HELP_EXPANDED_WIDTH, PN.HELP_EXPANDED_HEIGHT,
+           PN.NODE_SHAPE_CODE, PN.HEADER_SHAPE_CODE, PN.HEADER_X, PN.HEADER_Y, PN.HEADER_WIDTH, PN.HEADER_HEIGHT,
+           PN.HEADER_COLOR, PN.HEADER_BORDER_COLOR, PN.HEADER_TEXT_COLOR, PN.CREATED_AT, PN.UPDATED_AT
+      FROM PRCM_PROCESS_NODE PN LEFT JOIN PRCM_PROCESS_NODE PPN ON PPN.PROCESS_NODE_ID=PN.PARENT_NODE_ID
+     WHERE 1 = 1 AND PN.PROCESS_MAP_ID=#{processMapId} ORDER BY PN.PROCESS_NODE_ID
+  </select>
+  <!-- Process Map 연결선 목록 조회 -->
+  <select id="selectLinks" resultType="com.processmap.workspace.domain.DiagramRecords$LinkRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectLinks */ PL.PROCESS_LINK_ID, PL.LINK_KEY,
+           SN.NODE_KEY AS SOURCE_NODE_KEY, TN.NODE_KEY AS TARGET_NODE_KEY, PL.PARENT_NODE_ID AS PARENT_NODE_KEY,
+           PL.LINK_TYPE_CODE, PL.LINE_STYLE_CODE, PL.LINE_WIDTH, PL.LINE_COLOR AS COLOR, PL.START_MARKER_CODE,
+           PL.END_MARKER_CODE, PL.LINK_LABEL AS LABEL, PL.DESCRIPTION, PL.SOURCE_ANCHOR_X, PL.SOURCE_ANCHOR_Y,
+           PL.TARGET_ANCHOR_X, PL.TARGET_ANCHOR_Y, PL.SVG_PATH AS PATH_DATA
+      FROM PRCM_PROCESS_LINK PL
+      JOIN PRCM_PROCESS_NODE SN ON SN.PROCESS_NODE_ID=PL.SOURCE_NODE_ID AND SN.PROCESS_MAP_ID=PL.PROCESS_MAP_ID
+      JOIN PRCM_PROCESS_NODE TN ON TN.PROCESS_NODE_ID=PL.TARGET_NODE_ID AND TN.PROCESS_MAP_ID=PL.PROCESS_MAP_ID
+     WHERE 1 = 1 AND PL.PROCESS_MAP_ID=#{processMapId} ORDER BY PL.PROCESS_LINK_ID
+  </select>
+  <!-- Process Map 연결선 제어점 목록 조회 -->
+  <select id="selectControlPoints" resultType="com.processmap.workspace.domain.DiagramRecords$ControlPointRecord">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectControlPoints */ LCP.PROCESS_LINK_ID, LCP.POINT_ORDER, LCP.POINT_X, LCP.POINT_Y
+      FROM PRCM_LINK_CONTROL_POINT LCP JOIN PRCM_PROCESS_LINK PL ON PL.PROCESS_LINK_ID=LCP.PROCESS_LINK_ID
+     WHERE 1 = 1 AND PL.PROCESS_MAP_ID=#{processMapId} ORDER BY LCP.PROCESS_LINK_ID, LCP.POINT_ORDER
+  </select>
+  <!-- Object 부모 참조 초기화 -->
+  <update id="clearNodeParents">UPDATE /* com.processmap.workspace.mapper.DiagramMapper.clearNodeParents */ PRCM_PROCESS_NODE PN SET PN.PARENT_NODE_ID=NULL WHERE 1 = 1 AND PN.PROCESS_MAP_ID=#{processMapId}</update>
+  <!-- 역할 부모 참조 초기화 -->
+  <update id="clearRoleParents">UPDATE /* com.processmap.workspace.mapper.DiagramMapper.clearRoleParents */ PRCM_PROCESS_ROLE PR SET PR.PARENT_ROLE_ID=NULL WHERE 1 = 1 AND PR.PROCESS_MAP_ID=#{processMapId}</update>
+  <!-- Phase 부모 참조 초기화 -->
+  <update id="clearPhaseParents">UPDATE /* com.processmap.workspace.mapper.DiagramMapper.clearPhaseParents */ PRCM_PROCESS_PHASE PF SET PF.PARENT_PHASE_ID=NULL WHERE 1 = 1 AND PF.PROCESS_MAP_ID=#{processMapId}</update>
+  <!-- Process Map 연결선 전체 삭제 -->
+  <delete id="deleteLinks">DELETE PL FROM PRCM_PROCESS_LINK PL WHERE 1 = 1 AND PL.PROCESS_MAP_ID=#{processMapId}</delete>
+  <!-- Process Map Object 전체 삭제 -->
+  <delete id="deleteNodes">DELETE PN FROM PRCM_PROCESS_NODE PN WHERE 1 = 1 AND PN.PROCESS_MAP_ID=#{processMapId}</delete>
+  <!-- Process Map 역할 전체 삭제 -->
+  <delete id="deleteRoles">DELETE PR FROM PRCM_PROCESS_ROLE PR WHERE 1 = 1 AND PR.PROCESS_MAP_ID=#{processMapId}</delete>
+  <!-- Process Map Phase 전체 삭제 -->
+  <delete id="deletePhases">DELETE PF FROM PRCM_PROCESS_PHASE PF WHERE 1 = 1 AND PF.PROCESS_MAP_ID=#{processMapId}</delete>
+  <!-- Process Map 역할 등록 -->
+  <insert id="insertRole">
+    INSERT /* com.processmap.workspace.mapper.DiagramMapper.insertRole */ INTO PRCM_PROCESS_ROLE
+      (PROCESS_MAP_ID, PARENT_ROLE_ID, ROLE_KEY, ROLE_NAME, ROLE_HEIGHT, SIZE_ADJUSTED_YN, DISPLAY_ORDER, COLOR, TEXT_COLOR)
+    VALUES (#{processMapId}, (SELECT PR.PROCESS_ROLE_ID FROM PRCM_PROCESS_ROLE PR WHERE 1 = 1 AND PR.PROCESS_MAP_ID=#{processMapId} AND PR.ROLE_KEY=#{role.parentRoleKey}),
+      #{role.roleKey}, #{role.roleName}, #{role.roleHeight}, #{role.sizeAdjustedYn}, #{role.displayOrder}, #{role.color}, #{role.textColor})
+  </insert>
+  <!-- Process Map Phase 등록 -->
+  <insert id="insertPhase">
+    INSERT /* com.processmap.workspace.mapper.DiagramMapper.insertPhase */ INTO PRCM_PROCESS_PHASE
+      (PROCESS_MAP_ID, PARENT_PHASE_ID, PHASE_KEY, PHASE_NAME, PHASE_WIDTH, PHASE_HEIGHT, SIZE_ADJUSTED_YN, DISPLAY_ORDER, DESCRIPTION, COLOR)
+    VALUES (#{processMapId}, (SELECT PF.PROCESS_PHASE_ID FROM PRCM_PROCESS_PHASE PF WHERE 1 = 1 AND PF.PROCESS_MAP_ID=#{processMapId} AND PF.PHASE_KEY=#{phase.parentPhaseKey}),
+      #{phase.phaseKey}, #{phase.phaseName}, #{phase.phaseWidth}, #{phase.phaseHeight}, #{phase.sizeAdjustedYn}, #{phase.displayOrder}, #{phase.description}, #{phase.color})
+  </insert>
+  <!-- Process Map Object 등록 -->
+  <insert id="insertNode">
+    INSERT /* com.processmap.workspace.mapper.DiagramMapper.insertNode */ INTO PRCM_PROCESS_NODE
+      (PROCESS_MAP_ID, PARENT_NODE_ID, NODE_KEY, NODE_TYPE_CODE, POSITION_X, POSITION_Y, NODE_WIDTH, NODE_HEIGHT,
+       NODE_LABEL, PROCESS_ID, DESCRIPTION, TARGET_URL, BORDER_COLOR, BACKGROUND_COLOR, FILL_OPACITY, TEXT_COLOR,
+       BORDER_STYLE_CODE, BORDER_WIDTH, HELP_VISIBLE_YN, HELP_EXPANDED_WIDTH, HELP_EXPANDED_HEIGHT, NODE_SHAPE_CODE,
+       HEADER_SHAPE_CODE, HEADER_X, HEADER_Y, HEADER_WIDTH, HEADER_HEIGHT, HEADER_COLOR, HEADER_BORDER_COLOR, HEADER_TEXT_COLOR,
+       CREATED_AT, UPDATED_AT)
+    VALUES (#{processMapId}, (SELECT PN.PROCESS_NODE_ID FROM PRCM_PROCESS_NODE PN WHERE 1 = 1 AND PN.PROCESS_MAP_ID=#{processMapId} AND PN.NODE_KEY=#{node.parentNodeKey}),
+       #{node.nodeKey}, #{node.nodeTypeCode}, #{node.x}, #{node.y}, #{node.width}, #{node.height}, #{node.label}, #{node.processId},
+       #{node.description}, #{node.url}, #{node.borderColor}, #{node.backgroundColor}, #{node.fillOpacity}, #{node.textColor},
+       #{node.borderStyleCode}, #{node.borderWidth}, #{node.helpVisibleYn}, #{node.helpExpandedWidth}, #{node.helpExpandedHeight},
+       #{node.nodeShapeCode}, #{node.headerShapeCode}, #{node.headerX}, #{node.headerY}, #{node.headerWidth}, #{node.headerHeight},
+       #{node.headerColor}, #{node.headerBorderColor}, #{node.headerTextColor},
+       COALESCE(#{node.createdAt}, UTC_TIMESTAMP(6)), UTC_TIMESTAMP(6))
+  </insert>
+  <!-- Process Map 연결선 등록 -->
+  <insert id="insertLink">
+    INSERT /* com.processmap.workspace.mapper.DiagramMapper.insertLink */ INTO PRCM_PROCESS_LINK
+      (PROCESS_MAP_ID, SOURCE_NODE_ID, TARGET_NODE_ID, PARENT_NODE_ID, LINK_KEY, LINK_TYPE_CODE, LINE_STYLE_CODE, LINE_WIDTH,
+       LINE_COLOR, START_MARKER_CODE, END_MARKER_CODE, LINK_LABEL, DESCRIPTION, SOURCE_ANCHOR_X, SOURCE_ANCHOR_Y,
+       TARGET_ANCHOR_X, TARGET_ANCHOR_Y, SVG_PATH)
+    VALUES (#{processMapId},
+       (SELECT SN.PROCESS_NODE_ID FROM PRCM_PROCESS_NODE SN WHERE 1 = 1 AND SN.PROCESS_MAP_ID=#{processMapId} AND SN.NODE_KEY=#{link.sourceNodeKey}),
+       (SELECT TN.PROCESS_NODE_ID FROM PRCM_PROCESS_NODE TN WHERE 1 = 1 AND TN.PROCESS_MAP_ID=#{processMapId} AND TN.NODE_KEY=#{link.targetNodeKey}),
+       #{link.parentNodeKey}, #{link.linkKey}, #{link.linkTypeCode}, #{link.lineStyleCode}, #{link.lineWidth}, #{link.color}, #{link.startMarkerCode},
+       #{link.endMarkerCode}, #{link.label}, #{link.description}, #{link.sourceAnchorX}, #{link.sourceAnchorY},
+       #{link.targetAnchorX}, #{link.targetAnchorY}, #{link.pathData})
+  </insert>
+  <!-- Process Map 키로 연결선 식별자 조회 -->
+  <select id="selectLinkIdByKey" resultType="long">
+    SELECT /* com.processmap.workspace.mapper.DiagramMapper.selectLinkIdByKey */ PL.PROCESS_LINK_ID FROM PRCM_PROCESS_LINK PL
+     WHERE 1 = 1 AND PL.PROCESS_MAP_ID=#{processMapId} AND PL.LINK_KEY=#{linkKey}
+  </select>
+  <!-- 연결선 제어점 등록 -->
+  <insert id="insertControlPoint">
+    INSERT /* com.processmap.workspace.mapper.DiagramMapper.insertControlPoint */ INTO PRCM_LINK_CONTROL_POINT
+      (PROCESS_LINK_ID, POINT_ORDER, POINT_X, POINT_Y) VALUES (#{point.processLinkId}, #{point.pointOrder}, #{point.pointX}, #{point.pointY})
+  </insert>
+</mapper>

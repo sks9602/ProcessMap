@@ -1,10 +1,11 @@
 
-import React, { useState, useEffect, useMemo } from 'react';
-import { 
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import {
   NodeData, LinkData, DiagramData, NodeType, ToolMode, 
-  LinkType, ContextMenuState, LineStyle, ArrowShape, Role, Phase, ProjectInfo, User, OAuthProvider
+  LinkType, ContextMenuState, LineStyle, ArrowShape, Role, Phase, ProjectInfo, User, Coordinates,
+  ProcessMapLock, ProjectMember, ProjectMembershipApplication, ProjectRole
 } from './types';
-import { COLORS, DEFAULT_NEW_LINK, MOCK_INITIAL_DATA, DEFAULT_NODE_SIZE, DEFAULT_PHASE_HEIGHT } from './constants';
+import { COLORS, DEFAULT_NEW_LINK, MOCK_INITIAL_DATA, DEFAULT_NODE_SIZE, DEFAULT_PHASE_HEIGHT, DEFAULT_PROJECT_INFO } from './constants';
 import { Toolbar } from './components/Toolbar';
 import { SidebarLeft } from './components/SidebarLeft';
 import { SidebarRight } from './components/SidebarRight';
@@ -13,14 +14,158 @@ import { ContextMenu } from './components/ContextMenu';
 import { ProjectFormModal, ProjectListModal } from './components/ProjectModals';
 import { AuthModal } from './components/AuthModal';
 import { UserEditModal, ColorPickerModal } from './components/Modals';
-import { X, ChevronDown, ChevronRight, Plus, Trash, GripVertical, CornerDownRight, Edit2, CheckSquare, Square as SquareIcon, Check, Users, Download, Palette } from 'lucide-react';
+import { CollaborationControls } from './components/CollaborationControls';
+import { X, ChevronDown, ChevronRight, Plus, Trash, GripVertical, CornerDownRight, Edit2, CheckSquare, Square as SquareIcon, Check, Users, Download, Palette, CheckCircle2, AlertCircle } from 'lucide-react';
 import { getAbsoluteAnchor, getLinkPathInfo, generatePathWithJumps } from './utils/geometry';
 import { DEFAULT_PAPER_SIZE, getPaperDimensions } from './paperSizes';
-import { authApi, projectApi, dataApi } from './api';
-import { fitBoundedSegments, getLeafRolesInDisplayOrder, getRoleHeaderWidth, resizeBoundedSegments } from './utils/layoutResize';
+import { authApi, projectApi, dataApi, collaborationApi, getAccessToken, getApiErrorMessage, setAccessToken } from './api';
+import { createProjectRealtimeClient, type ProjectRealtimeClient, type ProjectRealtimeEvent, type RealtimeStatus } from './realtime';
+import { forgetOwnedMapLock, getClientInstanceId, reconcileStoredLockOwnership, rememberOwnedMapLock } from './clientInstance';
+import {
+  distributeSegmentsEvenly,
+  fitBoundedSegments,
+  getLeafRolesInDisplayOrder,
+  getRoleHeaderWidth,
+  resizeBoundedSegments,
+  segmentsFillAvailableSize,
+} from './utils/layoutResize';
+import { getProcessMapUpdateNotice, replaceRefreshedProcessMap } from './utils/processMapRefresh';
+import { serializeSvgForExport } from './utils/svgExport';
+import { buildObjectLibraryItems, diagramContainsObject } from './utils/objectLibrary';
+import { applySharedMapNameStyle, getMapNameContentOffset, getMapNameStyle } from './utils/mapNameStyle';
 
 const generateId = (prefix: string) => `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 const PHASE_HEADER_SEGMENT_ID = '__PHASE_HEADER__';
+
+type ObjectColorMemory = Pick<NodeData,
+  'BACKGROUND_COLOR' | 'BORDER_COLOR' | 'TEXT_COLOR'
+  | 'PROCESS_ID_FILL_COLOR' | 'PROCESS_ID_TEXT_COLOR'
+  | 'NAME_FILL_COLOR' | 'NAME_TEXT_COLOR'
+>;
+
+/** Returns roles with every rendered leaf lane evenly filling the available paper height. */
+function distributeRoleHeights(roles: Role[], availableHeight: number): Role[] {
+  const leafRoles = getLeafRolesInDisplayOrder(roles);
+  const heights = distributeSegmentsEvenly(
+    leafRoles.map(role => ({ id: role.ID, size: role.HEIGHT, minimum: 50 })),
+    availableHeight,
+  );
+  return roles.map(role => {
+    const height = heights.get(role.ID);
+    return height === undefined ? role : { ...role, HEIGHT: height, SIZE_ADJUSTED: false };
+  });
+}
+
+/** Returns phases with one sibling group evenly filling the available paper width. */
+function distributePhaseWidths(phases: Phase[], siblingIds: Set<string>, availableWidth: number): Phase[] {
+  const siblings = phases.filter(phase => siblingIds.has(phase.ID));
+  const widths = distributeSegmentsEvenly(
+    siblings.map(phase => ({ id: phase.ID, size: phase.WIDTH, minimum: 50 })),
+    availableWidth,
+  );
+  return phases.map(phase => {
+    const width = widths.get(phase.ID);
+    return width === undefined ? phase : { ...phase, WIDTH: width, SIZE_ADJUSTED: false };
+  });
+}
+
+/** Applies full-paper sizing to initial diagram segments that have never been manually adjusted. */
+function normalizeAutomaticLayout(diagram: DiagramData): DiagramData {
+  const paper = getPaperDimensions(diagram.PAPER_SIZE);
+  const availableWidth = paper.width - getRoleHeaderWidth(diagram.ROLES);
+  let normalizedPhases = diagram.PHASES || [];
+  const phaseParentIds = new Set(normalizedPhases.map(phase => phase.PARENT_ID ?? null));
+
+  phaseParentIds.forEach(parentId => {
+    const siblings = normalizedPhases
+      .filter(phase => (phase.PARENT_ID ?? null) === parentId)
+      .sort((left, right) => left.ORDER - right.ORDER);
+    const segments = siblings.map(phase => ({ id: phase.ID, size: phase.WIDTH, minimum: 50 }));
+    if (!siblings.some(phase => phase.SIZE_ADJUSTED === true) && !segmentsFillAvailableSize(segments, availableWidth)) {
+      normalizedPhases = distributePhaseWidths(normalizedPhases, new Set(siblings.map(phase => phase.ID)), availableWidth);
+    }
+  });
+
+  const rootPhases = normalizedPhases.filter(phase => (phase.PARENT_ID ?? null) === null);
+  const availableHeight = paper.height
+    - getMapNameContentOffset(diagram.MAP_NAME_STYLE)
+    - (rootPhases.length > 0 ? (diagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT) : 0);
+  const leafRoles = getLeafRolesInDisplayOrder(diagram.ROLES);
+  const roleSegments = leafRoles.map(role => ({ id: role.ID, size: role.HEIGHT, minimum: 50 }));
+  const normalizedRoles = !leafRoles.some(role => role.SIZE_ADJUSTED === true)
+    && !segmentsFillAvailableSize(roleSegments, availableHeight)
+      ? distributeRoleHeights(diagram.ROLES, availableHeight)
+      : diagram.ROLES;
+
+  return { ...diagram, ROLES: normalizedRoles, PHASES: normalizedPhases };
+}
+
+const INITIAL_DIAGRAM = normalizeAutomaticLayout(MOCK_INITIAL_DATA);
+
+interface ToastState {
+  message: string;
+  type: 'success' | 'warning' | 'error';
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+/** Serializes the server-persisted workspace fields for unsaved-change comparison. */
+function serializeWorkspace(projectInfo: ProjectInfo | null, diagrams: DiagramData[]): string {
+  return JSON.stringify({ projectInfo, diagrams });
+}
+
+interface WorkspaceSnapshotData {
+  projectInfo: ProjectInfo | null;
+  diagrams: DiagramData[];
+}
+
+/** Safely transforms only the server-confirmed portion of a persisted workspace snapshot. */
+function updateWorkspaceSnapshot(
+  snapshot: string,
+  transform: (saved: WorkspaceSnapshotData) => WorkspaceSnapshotData,
+): string {
+  try {
+    const saved = JSON.parse(snapshot) as WorkspaceSnapshotData;
+    if (!Array.isArray(saved.diagrams)) return snapshot;
+    const updated = transform(saved);
+    return serializeWorkspace(updated.projectInfo, updated.diagrams);
+  } catch {
+    return snapshot;
+  }
+}
+
+/** Reorders saved diagrams without marking unsaved diagram contents as persisted. */
+function reorderSavedDiagrams(saved: DiagramData[], orderedIds: string[]): DiagramData[] {
+  const byId = new Map(saved.map(diagram => [diagram.ID, diagram]));
+  return orderedIds.flatMap(id => {
+    const diagram = byId.get(id);
+    return diagram ? [diagram] : [];
+  });
+}
+
+/** Preserves the one-time lock token when a holder-only refresh describes the same owned lease. */
+export function mergeRefreshedMapLock(previous: ProcessMapLock | null, refreshed: ProcessMapLock | null): ProcessMapLock | null {
+  if (!previous || !refreshed || refreshed.lockToken) return refreshed;
+  const sameLease = previous.projectId === refreshed.projectId
+    && previous.mapId === refreshed.mapId
+    && previous.clientInstanceId === refreshed.clientInstanceId
+    && previous.holder.id === refreshed.holder.id;
+  return sameLease ? { ...refreshed, lockToken: previous.lockToken } : refreshed;
+}
+
+const INITIAL_WORKSPACE_SNAPSHOT = serializeWorkspace(DEFAULT_PROJECT_INFO, [INITIAL_DIAGRAM]);
+
+/** Starts a browser download for an in-memory file and releases its object URL. */
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 /** Detects an active IME composition so Enter does not prematurely submit Korean text. */
 const isImeComposing = (event: React.KeyboardEvent<HTMLInputElement>): boolean => {
@@ -37,21 +182,79 @@ interface MasterRoleDef {
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
-  const [authModal, setAuthModal] = useState<{ isOpen: boolean, mode: 'LOGIN' | 'SIGNUP' }>({ isOpen: true, mode: 'LOGIN' });
+  const [authModal, setAuthModal] = useState<{ isOpen: boolean, mode: 'LOGIN' | 'SIGNUP' }>({ isOpen: false, mode: 'LOGIN' });
+  const [isAuthBootstrapping, setIsAuthBootstrapping] = useState(true);
 
-  const [diagrams, setDiagrams] = useState<DiagramData[]>([MOCK_INITIAL_DATA]);
+  const [diagrams, setDiagrams] = useState<DiagramData[]>([INITIAL_DIAGRAM]);
   const [activeDiagramId, setActiveDiagramId] = useState<string>(MOCK_INITIAL_DATA.ID);
   
-  const [projectInfo, setProjectInfo] = useState<ProjectInfo | null>(null);
+  const [projectInfo, setProjectInfo] = useState<ProjectInfo | null>(DEFAULT_PROJECT_INFO);
+  const [lastSavedSnapshot, setLastSavedSnapshot] = useState(INITIAL_WORKSPACE_SNAPSHOT);
+  const [toast, setToast] = useState<ToastState | null>(null);
   const [isProjectFormOpen, setIsProjectFormOpen] = useState(false);
+  const [projectFormMode, setProjectFormMode] = useState<'CREATE' | 'EDIT'>('EDIT');
   const [isProjectListOpen, setIsProjectListOpen] = useState(false);
   const [projectList, setProjectList] = useState<ProjectInfo[]>([]);
   const [isProjectListLoading, setIsProjectListLoading] = useState(false);
   const [loadingProjectId, setLoadingProjectId] = useState<string | null>(null);
   const [projectListError, setProjectListError] = useState<string | null>(null);
+  const [projectMembers, setProjectMembers] = useState<ProjectMember[]>([]);
+  const [membershipApplications, setMembershipApplications] = useState<ProjectMembershipApplication[]>([]);
+  const [isParticipantManagerOpen, setIsParticipantManagerOpen] = useState(false);
+  const [mapLocks, setMapLocks] = useState<Record<string, ProcessMapLock>>({});
+  const [staleMapIds, setStaleMapIds] = useState<Set<string>>(new Set());
+  const [refreshingMapIds, setRefreshingMapIds] = useState<Set<string>>(new Set());
+  const [collaborationBusy, setCollaborationBusy] = useState(false);
+  const [collaborationError, setCollaborationError] = useState<string | null>(null);
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('DISCONNECTED');
+  const [, setWorkspaceVersion] = useState(0);
+  const [mapVersions, setMapVersions] = useState<Record<string, number>>({});
+  const [clientSessionId] = useState(getClientInstanceId);
+  const realtimeClientRef = React.useRef<ProjectRealtimeClient | null>(null);
+  const lastPublishedDiagramRef = React.useRef('');
   
   const activeDiagramIndex = diagrams.findIndex(d => d.ID === activeDiagramId);
   const activeDiagram = activeDiagramIndex >= 0 ? diagrams[activeDiagramIndex] : (diagrams.length > 0 ? diagrams[0] : null);
+  const activeMapLock = activeDiagram ? mapLocks[activeDiagram.ID] ?? null : null;
+  const processMapIdSignature = diagrams.map(diagram => diagram.ID).join('\u001f');
+
+  /** Updates the cached lock state for exactly one Process Map page. */
+  const updateMapLock = useCallback((mapId: string, value: React.SetStateAction<ProcessMapLock | null>) => {
+    setMapLocks(current => {
+      const previous = current[mapId] ?? null;
+      const next = typeof value === 'function'
+        ? (value as (lock: ProcessMapLock | null) => ProcessMapLock | null)(previous)
+        : value;
+      if (!next) {
+        if (!(mapId in current)) return current;
+        const updated = { ...current };
+        delete updated[mapId];
+        return updated;
+      }
+      return { ...current, [mapId]: next };
+    });
+  }, []);
+  const projectRole: ProjectRole = projectInfo?.myRole || 'OWNER';
+  const collaborationEnabled = Boolean(projectInfo?.id && projectInfo.myRole);
+  const ownsActiveMapLock = Boolean(
+      activeMapLock
+      && user?.id
+      && activeMapLock.holder.id === user.id
+      && activeMapLock.clientInstanceId === clientSessionId
+      && activeMapLock.mapId === activeDiagram?.ID
+      && activeMapLock.lockToken,
+  );
+  const ownedMapLocks = useMemo(() => Object.values(mapLocks).filter(lock =>
+    Boolean(user?.id && lock.holder.id === user.id && lock.clientInstanceId === clientSessionId && lock.lockToken),
+  ), [clientSessionId, mapLocks, user?.id]);
+  const isMapReadOnly = collaborationEnabled && (
+      projectRole === 'VIEWER' || !ownsActiveMapLock || realtimeStatus !== 'CONNECTED'
+  );
+
+  /** Persists newly issued or renewed lock proof for refresh recovery in this browser tab. */
+  useEffect(() => {
+    if (activeMapLock?.lockToken && ownsActiveMapLock) rememberOwnedMapLock(activeMapLock);
+  }, [activeMapLock, ownsActiveMapLock]);
 
   const [currentViewId, setCurrentViewId] = useState<string | null>(null);
   const [viewStack, setViewStack] = useState<{id: string, name: string}[]>([]);
@@ -68,6 +271,30 @@ export default function App() {
   const [defaultFillColor, setDefaultFillColor] = useState<string | null>(null);
   const [defaultStrokeColor, setDefaultStrokeColor] = useState<string | null>(null);
   const [defaultTextColor, setDefaultTextColor] = useState<string | null>(null);
+  const [lastSelectedObjectColors, setLastSelectedObjectColors] = useState<ObjectColorMemory | null>(null);
+
+  /** Remembers the most recently selected object's visible colors for subsequent object and line creation. */
+  useEffect(() => {
+    if (!activeDiagram || selectedNodeIds.size === 0) return;
+    const selectedNode = activeDiagram.NODES.find(node => selectedNodeIds.has(node.ID));
+    if (!selectedNode) return;
+
+    const fillColor = selectedNode.NAME_FILL_COLOR ?? selectedNode.BACKGROUND_COLOR ?? '#ffffff';
+    const strokeColor = selectedNode.BORDER_COLOR ?? COLORS.nodeBorder;
+    const textColor = selectedNode.NAME_TEXT_COLOR ?? selectedNode.TEXT_COLOR ?? '#1f2937';
+    setDefaultFillColor(fillColor);
+    setDefaultStrokeColor(strokeColor);
+    setDefaultTextColor(textColor);
+    setLastSelectedObjectColors({
+      BACKGROUND_COLOR: fillColor,
+      BORDER_COLOR: strokeColor,
+      TEXT_COLOR: textColor,
+      PROCESS_ID_FILL_COLOR: selectedNode.PROCESS_ID_FILL_COLOR,
+      PROCESS_ID_TEXT_COLOR: selectedNode.PROCESS_ID_TEXT_COLOR,
+      NAME_FILL_COLOR: selectedNode.NAME_FILL_COLOR ?? fillColor,
+      NAME_TEXT_COLOR: selectedNode.NAME_TEXT_COLOR ?? textColor,
+    });
+  }, [activeDiagram, selectedNodeIds]);
   
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isObjectListMode, setIsObjectListMode] = useState(false);
@@ -101,10 +328,269 @@ export default function App() {
   const [editingPhaseName, setEditingPhaseName] = useState('');
   const [draggedPhaseId, setDraggedPhaseId] = useState<string | null>(null);
 
-  const allProjectNodes = useMemo(() => {
-      const targetTypes = [NodeType.UNIT_PROCESS, NodeType.GROUP_PROCESS, NodeType.GROUP_DIVISION];
-      return diagrams.flatMap(d => d.NODES).filter(n => targetTypes.includes(n.TYPE));
+  const currentWorkspaceSnapshot = useMemo(() => serializeWorkspace(projectInfo, diagrams), [projectInfo, diagrams]);
+  const hasUnsavedChanges = currentWorkspaceSnapshot !== lastSavedSnapshot && (!collaborationEnabled || ownsActiveMapLock);
+
+  /** Displays one transient status message in the lower-right toast region. */
+  const showToast = useCallback((message: string, type: ToastState['type'], action?: Pick<ToastState, 'actionLabel' | 'onAction'>) => {
+      setToast({ message, type, ...action });
+  }, []);
+
+  /** Reloads exactly one changed Process Map and clears all refresh indicators for that page. */
+  const refreshProcessMap = useCallback(async (mapId: string) => {
+    if (!projectInfo?.id) return;
+    setRefreshingMapIds(current => new Set(current).add(mapId));
+    try {
+      const refreshed = await dataApi.loadMap(projectInfo.id, mapId);
+      const normalized = normalizeAutomaticLayout(refreshed.diagram);
+      setDiagrams(current => replaceRefreshedProcessMap(current, normalized));
+      setMapVersions(current => ({ ...current, [mapId]: refreshed.version ?? current[mapId] ?? 0 }));
+      setLastSavedSnapshot(previous => updateWorkspaceSnapshot(previous, saved => ({
+        ...saved,
+        diagrams: saved.diagrams.map(diagram => diagram.ID === mapId ? normalized : diagram),
+      })));
+      setStaleMapIds(current => {
+        const updated = new Set(current);
+        updated.delete(mapId);
+        return updated;
+      });
+      showToast(`${normalized.NAME} 페이지를 최신 상태로 다시 불러왔습니다.`, 'success');
+    } catch (error) {
+      showToast(getApiErrorMessage(error, '변경된 Process Map을 다시 불러오지 못했습니다.'), 'error');
+    } finally {
+      setRefreshingMapIds(current => {
+        const updated = new Set(current);
+        updated.delete(mapId);
+        return updated;
+      });
+    }
+  }, [projectInfo?.id, showToast]);
+
+  /** Returns the application to the login gateway when realtime authentication cannot be renewed. */
+  const handleAuthenticationExpired = useCallback(() => {
+    setAccessToken(null);
+    setUser(null);
+    setMapLocks({});
+    setRealtimeStatus('DISCONNECTED');
+    setAuthModal({ isOpen: true, mode: 'LOGIN' });
+    showToast('로그인 세션이 만료되었습니다. 다시 로그인해 주세요.', 'warning');
+  }, [showToast]);
+
+  /** Restores the authenticated user before deciding whether to show the login gateway. */
+  useEffect(() => {
+    let current = true;
+    authApi.me()
+      .then(async currentUser => {
+        if (!current) return;
+        setUser(currentUser);
+        setAuthModal(previous => ({ ...previous, isOpen: false }));
+        await restoreAuthenticatedProject();
+      })
+      .catch(() => {
+        if (current) setAuthModal({ isOpen: true, mode: 'LOGIN' });
+      })
+      .finally(() => {
+        if (current) setIsAuthBootstrapping(false);
+      });
+    return () => { current = false; };
+  }, []);
+
+  /** Loads current project participants and owner-visible membership applications. */
+  const refreshCollaboration = useCallback(async () => {
+    if (!projectInfo?.id || !collaborationEnabled) return;
+    setCollaborationBusy(true);
+    setCollaborationError(null);
+    try {
+      const [members, applications] = await Promise.all([
+        collaborationApi.getMembers(projectInfo.id),
+        projectRole === 'OWNER' ? collaborationApi.getMembershipApplications(projectInfo.id) : Promise.resolve([]),
+      ]);
+      setProjectMembers(members);
+      setMembershipApplications(applications.filter(application => application.status === 'PENDING'));
+    } catch (error) {
+      setCollaborationError(getApiErrorMessage(error, '협업 정보를 불러오지 못했습니다.'));
+    } finally {
+      setCollaborationBusy(false);
+    }
+  }, [collaborationEnabled, projectInfo?.id, projectRole]);
+
+  /** Applies lock, membership, and save notifications received from the project STOMP room. */
+  const handleRealtimeEvent = useCallback((event: ProjectRealtimeEvent) => {
+    if (event.projectId !== projectInfo?.id) return;
+    if (event.version !== undefined) setWorkspaceVersion(current => Math.max(current, event.version || 0));
+    if (event.mapId && ['PROCESS_MAP_LOCK_RELEASED', 'PROCESS_MAP_LOCK_EXPIRED', 'PROCESS_MAP_LOCK_FORCE_RELEASED'].includes(event.type)) {
+      if (projectInfo?.id) forgetOwnedMapLock(projectInfo.id, event.mapId);
+      updateMapLock(event.mapId, null);
+    } else if (event.mapId && event.type === 'PROCESS_MAP_LOCK_ACQUIRED' && projectInfo?.id) {
+      collaborationApi.getMapLock(projectInfo.id, event.mapId)
+        .then(lock => updateMapLock(event.mapId!, previous => mergeRefreshedMapLock(previous, lock)))
+        .catch(() => undefined);
+    }
+    if (['PARTICIPANT_JOINED', 'PARTICIPANT_ROLE_CHANGED', 'PARTICIPANT_REMOVED', 'SHARE_CODE_CREATED', 'SHARE_CODE_REVOKED'].includes(event.type)) {
+      void refreshCollaboration();
+    }
+    const updateNotice = getProcessMapUpdateNotice(event, clientSessionId, diagrams);
+    if (updateNotice) {
+        setStaleMapIds(current => new Set(current).add(updateNotice.mapId));
+        showToast(`다른 세션에서 '${updateNotice.mapName}' 페이지를 저장했습니다. 변경사항을 다시 불러올까요?`, 'warning', {
+          actionLabel: '다시 불러오기',
+          onAction: () => void refreshProcessMap(updateNotice.mapId),
+        });
+    }
+    if (event.type === 'PROCESS_MAP_CHANGED' && event.mapId === activeDiagram?.ID && !ownsActiveMapLock) {
+      const payload = event.payload as { diagram?: DiagramData; clientInstanceId?: string; clientSessionId?: string } | undefined;
+      if (payload?.diagram && (payload.clientInstanceId ?? payload.clientSessionId) !== clientSessionId) {
+        setDiagrams(current => current.map(diagram => diagram.ID === payload.diagram?.ID ? payload.diagram : diagram));
+      }
+    }
+  }, [activeDiagram?.ID, clientSessionId, diagrams, ownsActiveMapLock, projectInfo?.id, refreshCollaboration, refreshProcessMap, showToast, updateMapLock]);
+
+  const realtimeEventHandlerRef = React.useRef(handleRealtimeEvent);
+  useEffect(() => {
+    realtimeEventHandlerRef.current = handleRealtimeEvent;
+  }, [handleRealtimeEvent]);
+
+  /** Connects the authenticated project to its STOMP event room and stops it on project changes. */
+  useEffect(() => {
+    if (isAuthBootstrapping || !user || !projectInfo?.id || !collaborationEnabled) {
+      setRealtimeStatus('DISCONNECTED');
+      return;
+    }
+    const client = createProjectRealtimeClient({
+      projectId: projectInfo.id,
+      getAccessToken,
+      refreshAccessToken: authApi.refresh,
+      onAuthenticationExpired: handleAuthenticationExpired,
+      onEvent: event => realtimeEventHandlerRef.current(event),
+      onStatusChange: setRealtimeStatus,
+    });
+    realtimeClientRef.current = client;
+    client.activate();
+    return () => {
+      realtimeClientRef.current = null;
+      client.deactivate();
+    };
+  }, [collaborationEnabled, handleAuthenticationExpired, isAuthBootstrapping, projectInfo?.id, user]);
+
+  /** Debounces owned-map edits into the project STOMP room for live read-only viewers. */
+  useEffect(() => {
+    if (!projectInfo?.id || !activeDiagram || !ownsActiveMapLock || realtimeStatus !== 'CONNECTED') return;
+    const serializedDiagram = JSON.stringify(activeDiagram);
+    if (lastPublishedDiagramRef.current === serializedDiagram) return;
+    const timerId = window.setTimeout(() => {
+      realtimeClientRef.current?.publish(
+        `/app/projects/${projectInfo.id}/process-maps/${activeDiagram.ID}/changes`,
+        {
+          eventId: `${clientSessionId}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          baseVersion: mapVersions[activeDiagram.ID] ?? 0,
+          clientInstanceId: clientSessionId,
+          lockToken: activeMapLock?.lockToken,
+          diagram: activeDiagram,
+        },
+      );
+      lastPublishedDiagramRef.current = serializedDiagram;
+    }, 500);
+    return () => window.clearTimeout(timerId);
+  }, [activeDiagram, activeMapLock?.lockToken, clientSessionId, mapVersions, ownsActiveMapLock, projectInfo?.id, realtimeStatus]);
+
+  /** Loads every page's current Lock holder so Process Overview remains project-wide accurate. */
+  useEffect(() => {
+    if (isAuthBootstrapping || !projectInfo?.id || !collaborationEnabled || !processMapIdSignature) return;
+    let current = true;
+    const projectId = projectInfo.id;
+    const mapIds = processMapIdSignature.split('\u001f');
+    setMapLocks(existing => Object.fromEntries(Object.entries(existing).filter(([mapId]) => mapIds.includes(mapId))));
+    Promise.allSettled(mapIds.map(async mapId => ({ mapId, lock: await collaborationApi.getMapLock(projectId, mapId) })))
+      .then(results => {
+        if (!current) return;
+        results.forEach(result => {
+          if (result.status === 'fulfilled') {
+            const { mapId, lock } = result.value;
+            updateMapLock(mapId, previous => mergeRefreshedMapLock(previous, lock));
+          }
+        });
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed?.status === 'rejected') {
+          setCollaborationError(getApiErrorMessage(failed.reason, '일부 Process Map Lock 상태를 확인하지 못했습니다.'));
+        }
+      });
+    return () => { current = false; };
+  }, [collaborationEnabled, isAuthBootstrapping, processMapIdSignature, projectInfo?.id, updateMapLock]);
+
+  /** Restores membership and map-lock state independently of the realtime room connection. */
+  useEffect(() => {
+    if (isAuthBootstrapping || !projectInfo?.id || !activeDiagram?.ID || !collaborationEnabled || !user?.id) return;
+    let current = true;
+    void refreshCollaboration();
+    collaborationApi.getMapLock(projectInfo.id, activeDiagram.ID)
+      .then(async lock => {
+        if (!current || !user?.id) return;
+        let restored = reconcileStoredLockOwnership(
+          lock,
+          projectInfo.id!,
+          activeDiagram.ID,
+          user.id,
+          clientSessionId,
+        );
+        if (restored && !restored.lockToken && restored.holder.id === user.id) {
+          try {
+            restored = await collaborationApi.acquireMapLock(projectInfo.id!, activeDiagram.ID, clientSessionId);
+          } catch (error) {
+            if (current) {
+              updateMapLock(activeDiagram.ID, restored);
+              setCollaborationError(getApiErrorMessage(error, '새로고침 후 Process Map Lock을 복원하지 못했습니다.'));
+            }
+            return;
+          }
+        }
+        if (!current) return;
+        updateMapLock(activeDiagram.ID, previous => mergeRefreshedMapLock(previous, restored));
+      })
+      .catch(error => { if (current) setCollaborationError(getApiErrorMessage(error, 'Process Map 잠금 상태를 확인하지 못했습니다.')); });
+    return () => { current = false; };
+  }, [activeDiagram?.ID, clientSessionId, collaborationEnabled, isAuthBootstrapping, projectInfo?.id, refreshCollaboration, updateMapLock, user?.id]);
+
+  /** Renews every explicitly acquired Process Map lease independently of page selection. */
+  useEffect(() => {
+    if (!projectInfo?.id || ownedMapLocks.length === 0) return;
+    const timerId = window.setInterval(() => {
+      ownedMapLocks.forEach(ownedLock => {
+        collaborationApi.renewMapLock(projectInfo.id!, ownedLock.mapId, clientSessionId, ownedLock.lockToken)
+          .then(lock => updateMapLock(ownedLock.mapId, lock))
+          .catch(error => {
+            updateMapLock(ownedLock.mapId, null);
+            setCollaborationError(getApiErrorMessage(error, 'Process Map 잠금 갱신에 실패했습니다.'));
+          });
+      });
+    }, 20_000);
+    return () => window.clearInterval(timerId);
+  }, [clientSessionId, ownedMapLocks, projectInfo?.id, updateMapLock]);
+
+  /** Closes mutation-only surfaces immediately when the active map becomes read-only. */
+  useEffect(() => {
+    if (!isMapReadOnly) return;
+    setToolMode('SELECT');
+    setIsMapActorModalOpen(false);
+    setIsActorManagerOpen(false);
+    setIsPhaseManagerOpen(false);
+    setContextMenu(previous => ({ ...previous, visible: false }));
+  }, [isMapReadOnly]);
+
+  /** Confirms whether unsaved workspace changes may be discarded before switching projects. */
+  const confirmProjectChange = useCallback((): boolean => {
+      if (!hasUnsavedChanges) return true;
+      return window.confirm('저장되지 않은 변경사항이 있습니다. 프로젝트를 변경하면 변경사항이 사라집니다. 계속하시겠습니까?');
+  }, [hasUnsavedChanges]);
+
+  const objectLibraryItems = useMemo(() => {
+      return buildObjectLibraryItems(diagrams);
   }, [diagrams]);
+
+  /** Exposes every Process Overview page as an Object Library filter option. */
+  const objectLibraryProcessMaps = useMemo(() => diagrams.map(diagram => ({
+      diagramId: diagram.ID,
+      diagramName: diagram.NAME,
+  })), [diagrams]);
 
   const visiblePhases = useMemo(() => {
       if (!activeDiagram?.PHASES) return [];
@@ -115,50 +601,72 @@ export default function App() {
 
   // --- API Integration Handlers ---
 
+  /** Authenticates an email account and unlocks the application gateway. */
   const handleLogin = async (email: string, password: string) => {
       try {
           const userData = await authApi.login(email, password);
           setUser(userData);
+          setIsAuthBootstrapping(false);
+          await restoreAuthenticatedProject();
       } catch (error) {
           console.error("Login failed", error);
-          throw error; 
+          throw new Error(getApiErrorMessage(error, '로그인에 실패했습니다. 이메일과 비밀번호를 확인해주세요.'));
       }
   };
 
+  /** Registers an email account and starts its authenticated session. */
   const handleSignup = async (email: string, password: string, name: string) => {
       try {
           const userData = await authApi.signup(email, password, name);
           setUser(userData);
+          setIsAuthBootstrapping(false);
+          await restoreAuthenticatedProject();
       } catch (error) {
           console.error("Signup failed", error);
-          throw error;
+          throw new Error(getApiErrorMessage(error, '회원가입에 실패했습니다. 입력값을 확인해주세요.'));
       }
   };
 
-  /** Authenticates through a selected mock OAuth provider. */
-  const handleOAuthLogin = async (provider: OAuthProvider) => {
+  /** Releases every lease owned by this tab, invalidates the session, and restores the login gateway. */
+  const handleLogout = async () => {
+      if (projectInfo?.id && user?.id) {
+        const ownedLocks = Object.values(mapLocks).filter(lock =>
+          lock.holder.id === user.id && lock.clientInstanceId === clientSessionId && lock.lockToken,
+        );
+        await Promise.allSettled(ownedLocks.map(async lock => {
+          await collaborationApi.releaseMapLock(projectInfo.id!, lock.mapId, clientSessionId, lock.lockToken);
+          forgetOwnedMapLock(projectInfo.id!, lock.mapId);
+        }));
+      }
       try {
-          const userData = await authApi.oauthLogin(provider);
-          setUser(userData);
+        await authApi.logout();
       } catch (error) {
-          console.error('OAuth login failed', error);
-          throw error;
+        console.error('Logout failed', error);
       }
-  };
-
-  const handleLogout = () => {
       setUser(null);
-      setProjectInfo(null);
-      setDiagrams([MOCK_INITIAL_DATA]);
+      setProjectInfo(DEFAULT_PROJECT_INFO);
+      setDiagrams([INITIAL_DIAGRAM]);
       setActiveDiagramId(MOCK_INITIAL_DATA.ID);
+      setLastSavedSnapshot(INITIAL_WORKSPACE_SNAPSHOT);
       setAuthModal({ isOpen: true, mode: 'LOGIN' });
+      setProjectMembers([]);
+      setMembershipApplications([]);
+      setIsParticipantManagerOpen(false);
+      setMapLocks({});
+      setStaleMapIds(new Set());
+      setRefreshingMapIds(new Set());
+      setRealtimeStatus('DISCONNECTED');
+      setMapVersions({});
+      setWorkspaceVersion(0);
   };
 
+  /** Opens profile editing for the authenticated user. */
   const handleEditUser = () => {
       if (!user) return;
       setUserEditModalOpen(true);
   };
   
+  /** Persists profile changes and replaces the displayed user with the server response. */
   const handleSaveUserInfo = async (newName: string, newPassword?: string) => {
       if(user) {
           try {
@@ -174,46 +682,138 @@ export default function App() {
       }
   };
 
-  const handleSaveData = async () => {
+  const handleSaveData = useCallback(async () => {
     if (!projectInfo) {
-      alert("Please create or load a project first.");
+      showToast('저장할 프로젝트를 먼저 생성하거나 불러와 주세요.', 'warning');
+      return;
+    }
+
+    if (!activeDiagram) return;
+    if (user && !collaborationEnabled) {
+      showToast('서버 프로젝트를 먼저 불러온 후 저장해 주세요.', 'warning');
+      return;
+    }
+    if (collaborationEnabled && (isMapReadOnly || !activeMapLock)) {
+      showToast('활성 Process Map의 Lock을 획득한 후 저장할 수 있습니다.', 'warning');
       return;
     }
 
     try {
-      const payload = {
-        project: projectInfo,
-        diagrams: diagrams,
-        updatedBy: user?.email,
-        updatedAt: new Date().toISOString()
-      };
-
-      await dataApi.save(payload);
-      alert('Successfully saved to server.');
+      if (collaborationEnabled && projectInfo.id && activeMapLock) {
+        const result = await collaborationApi.saveActiveMap(
+          projectInfo.id,
+          activeDiagram,
+          mapVersions[activeDiagram.ID] ?? 0,
+          clientSessionId,
+          activeMapLock.lockToken,
+        );
+        setMapVersions(current => ({ ...current, [activeDiagram.ID]: result.version }));
+        const savedDiagram = result.diagram ?? activeDiagram;
+        setDiagrams(current => current.map(diagram => diagram.ID === savedDiagram.ID ? savedDiagram : diagram));
+        setLastSavedSnapshot(previous => updateWorkspaceSnapshot(previous, saved => ({
+          ...saved,
+          diagrams: saved.diagrams.map(diagram => diagram.ID === savedDiagram.ID ? savedDiagram : diagram),
+        })));
+        setStaleMapIds(current => {
+          const updated = new Set(current);
+          updated.delete(activeDiagram.ID);
+          return updated;
+        });
+      } else {
+        await dataApi.save({
+          project: projectInfo,
+          diagrams,
+          updatedBy: user?.email,
+          updatedAt: new Date().toISOString(),
+        });
+        setLastSavedSnapshot(currentWorkspaceSnapshot);
+      }
+      showToast('Process Map이 서버에 저장되었습니다.', 'success');
     } catch (error) {
       console.error('Save error:', error);
-      alert('Failed to save data to server.');
+      showToast('서버 저장에 실패했습니다. 잠시 후 다시 시도해 주세요.', 'error');
     }
-  };
+  }, [activeDiagram, activeMapLock, clientSessionId, collaborationEnabled, currentWorkspaceSnapshot, diagrams, isMapReadOnly, mapVersions, projectInfo, showToast, user]);
 
+  useEffect(() => {
+    if (!toast || toast.onAction) return;
+    const timerId = window.setTimeout(() => setToast(null), 3500);
+    return () => window.clearTimeout(timerId);
+  }, [toast]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+
+    /** Requests the browser's native close confirmation while workspace changes are unsaved. */
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    /** Saves the current project for Ctrl+S regardless of the keyboard's letter case. */
+    const handleSaveShortcut = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.key.toLowerCase() !== 's') return;
+      event.preventDefault();
+      void handleSaveData();
+    };
+
+    window.addEventListener('keydown', handleSaveShortcut);
+    return () => window.removeEventListener('keydown', handleSaveShortcut);
+  }, [handleSaveData]);
+
+  /** Creates server-owned project metadata without sending the current project's identifier. */
   const handleCreateProject = async (data: ProjectInfo) => {
+    let createdProjectId: string | undefined;
     try {
-        const newProject = await projectApi.create({ ...data, id: generateId('proj') });
+        const createRequest: ProjectInfo = {
+          name: data.name,
+          customer: data.customer,
+          startDate: data.startDate,
+          endDate: data.endDate,
+        };
+        const createdProject = await projectApi.create(createRequest);
+        const newProject = { ...createdProject, myRole: createdProject.myRole ?? 'OWNER' as const };
+        createdProjectId = newProject.id;
+        const initialMap = { ...INITIAL_DIAGRAM, ID: generateId('map') };
+        const createdMapResult = newProject.id && user
+          ? await collaborationApi.createMap(newProject.id, initialMap, 0)
+          : { diagram: initialMap, version: 0 };
+        const createdMap = createdMapResult.diagram;
         setProjectInfo(newProject);
-        setDiagrams([MOCK_INITIAL_DATA]); 
-        setActiveDiagramId(MOCK_INITIAL_DATA.ID);
-        setIsProjectFormOpen(false);
+        setProjectMembers([]);
+        setMembershipApplications([]);
+        setDiagrams([createdMap]);
+        setActiveDiagramId(createdMap.ID);
+        setMapVersions({ [createdMap.ID]: createdMapResult.version ?? 0 });
+        setLastSavedSnapshot(serializeWorkspace(newProject, [createdMap]));
+        setIsProjectFormOpen(true);
+        setProjectFormMode('EDIT');
     } catch (error) {
+        if (createdProjectId) {
+          try {
+            await projectApi.delete(createdProjectId);
+          } catch (rollbackError) {
+            console.error('Failed to roll back project after initial map creation failure', rollbackError);
+          }
+        }
         console.error("Failed to create project", error);
         alert('Failed to create project.');
     }
   };
 
+  /** Updates the active project's metadata while retaining its access role. */
   const handleUpdateProject = async (data: ProjectInfo) => {
     if (!projectInfo) return;
     try {
-        const updated = await projectApi.update({ ...projectInfo, ...data });
+        const response = await projectApi.update({ ...projectInfo, ...data });
+        const updated = { ...projectInfo, ...response, myRole: response.myRole ?? projectInfo.myRole };
         setProjectInfo(updated);
+        setLastSavedSnapshot(previous => updateWorkspaceSnapshot(previous, saved => ({ ...saved, projectInfo: updated })));
         setIsProjectFormOpen(false);
     } catch (error) {
         console.error("Failed to update project", error);
@@ -228,7 +828,7 @@ export default function App() {
      setProjectListError(null);
      try {
          const list = await projectApi.getList();
-         setProjectList(list);
+         setProjectList(list.filter(project => Boolean(project.myRole)));
      } catch (error) {
          console.error("Failed to load project list", error);
          setProjectListError('프로젝트 목록을 불러오지 못했습니다. 다시 시도해 주세요.');
@@ -237,19 +837,66 @@ export default function App() {
      }
   };
 
+  /** Opens the project selector without discarding or replacing the active workspace. */
+  const handleLoadProjectRequest = () => {
+      void handleLoadProjectList();
+  };
+
+  /** Opens the new-project form only after the user accepts discarding unsaved changes. */
+  const handleNewProjectRequest = () => {
+      if (!confirmProjectChange()) return;
+      setProjectFormMode('CREATE');
+      setIsProjectFormOpen(true);
+  };
+
+  /** Opens the current-project metadata form in edit mode. */
+  const handleEditProjectRequest = () => {
+      setProjectFormMode('EDIT');
+      setIsProjectFormOpen(true);
+      if (projectRole === 'OWNER') void refreshCollaboration();
+  };
+
+  /** Opens participant management from the PROJECT toolbar and refreshes its server state. */
+  const handleOpenParticipantManager = () => {
+      setIsParticipantManagerOpen(true);
+      setCollaborationError(null);
+      if (collaborationEnabled) void refreshCollaboration();
+  };
+
   /** Loads the selected project's metadata and replaces the complete Process Map workspace. */
   const handleLoadProjectDetail = async (project: ProjectInfo) => {
       if (!project.id) return;
+      if (projectInfo?.id === project.id) {
+          setProjectListError(null);
+          setIsProjectListOpen(false);
+          return;
+      }
+      if (!confirmProjectChange()) return;
+      if (projectInfo?.id && ownedMapLocks.length > 0) {
+          const releaseResults = await Promise.allSettled(ownedMapLocks.map(async lock => {
+              await collaborationApi.releaseMapLock(projectInfo.id!, lock.mapId, clientSessionId, lock.lockToken);
+              forgetOwnedMapLock(projectInfo.id!, lock.mapId);
+          }));
+          if (releaseResults.some(result => result.status === 'rejected')) {
+              showToast('일부 기존 Lock은 만료 시 자동 해제됩니다.', 'warning');
+          }
+          setMapLocks({});
+      }
       setLoadingProjectId(project.id);
       setProjectListError(null);
       try {
           const loadedData = await dataApi.load(project.id);
-          const loadedDiagrams = loadedData?.diagrams?.length
-              ? loadedData.diagrams
-              : [{ ...MOCK_INITIAL_DATA, ID: `${project.id}-main`, NAME: `${project.name} Process Map` }];
+          if (!loadedData?.diagrams?.length) throw new Error('The project has no Process Maps.');
+          const loadedDiagrams = applySharedMapNameStyle(loadedData.diagrams).map(normalizeAutomaticLayout);
 
-          setProjectInfo(loadedData?.project ?? project);
+          const loadedProject = loadedData?.project ? { ...project, ...loadedData.project } : project;
+          setProjectInfo(loadedProject);
+          setProjectMembers([]);
+          setMembershipApplications([]);
           setDiagrams(loadedDiagrams);
+          setLastSavedSnapshot(serializeWorkspace(loadedProject, loadedDiagrams));
+          setWorkspaceVersion(loadedData.version ?? loadedProject.version ?? 0);
+          setMapVersions(loadedData.mapVersions ?? {});
           setActiveDiagramId(loadedDiagrams[0].ID);
           setCurrentViewId(null);
           setViewStack([]);
@@ -258,13 +905,168 @@ export default function App() {
           setSelectedPhaseId(null);
           setSelectedRoleId(null);
           setMasterRoles({});
+          setMapLocks({});
+          setStaleMapIds(new Set());
+          setRefreshingMapIds(new Set());
           setIsObjectListMode(false);
           setIsProjectListOpen(false);
+          try {
+              await projectApi.setLastViewed(project.id);
+          } catch (error) {
+              showToast(getApiErrorMessage(error, 'The last viewed project could not be recorded.'), 'warning');
+          }
       } catch (error) {
           console.error("Failed to load project data", error);
           setProjectListError('선택한 프로젝트의 Process Map을 불러오지 못했습니다.');
       } finally {
           setLoadingProjectId(null);
+      }
+  };
+
+  /** Restores the server-recorded last project, falling back to the first approved membership. */
+  const restoreAuthenticatedProject = async (): Promise<void> => {
+      try {
+          const lastViewed = await projectApi.getLastViewed();
+          if (lastViewed?.id && lastViewed.myRole) {
+              await handleLoadProjectDetail(lastViewed);
+              return;
+          }
+          const approvedProjects = (await projectApi.getList()).filter(project => Boolean(project.myRole));
+          if (approvedProjects[0]) await handleLoadProjectDetail(approvedProjects[0]);
+      } catch (error) {
+          showToast(getApiErrorMessage(error, 'The project workspace could not be restored.'), 'warning');
+      }
+  };
+
+  /** Acquires the active Process Map lease and enables editing after server confirmation. */
+  const handleAcquireMapLock = async () => {
+      if (!projectInfo?.id || !activeDiagram) return;
+      setCollaborationBusy(true);
+      setCollaborationError(null);
+      try {
+          const lock = await collaborationApi.acquireMapLock(projectInfo.id, activeDiagram.ID, clientSessionId);
+          updateMapLock(activeDiagram.ID, lock);
+          lastPublishedDiagramRef.current = JSON.stringify(activeDiagram);
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, 'Process Map Lock을 획득하지 못했습니다.'));
+      } finally {
+          setCollaborationBusy(false);
+      }
+  };
+
+  /** Releases the active Process Map lease owned by this browser tab. */
+  const handleReleaseMapLock = async () => {
+      if (!projectInfo?.id || !activeDiagram || !activeMapLock) return;
+      setCollaborationBusy(true);
+      try {
+          await collaborationApi.releaseMapLock(projectInfo.id, activeDiagram.ID, clientSessionId, activeMapLock.lockToken);
+          forgetOwnedMapLock(projectInfo.id, activeDiagram.ID);
+          updateMapLock(activeDiagram.ID, null);
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, 'Process Map Lock을 해제하지 못했습니다.'));
+      } finally {
+          setCollaborationBusy(false);
+      }
+  };
+
+  /** Lets an owner force-release another holder's lock with a required audit reason. */
+  const handleForceReleaseMapLock = async (reason: string) => {
+      if (!projectInfo?.id || !activeDiagram || projectRole !== 'OWNER') return;
+      setCollaborationBusy(true);
+      try {
+          await collaborationApi.forceReleaseMapLock(projectInfo.id, activeDiagram.ID, reason);
+          forgetOwnedMapLock(projectInfo.id, activeDiagram.ID);
+          updateMapLock(activeDiagram.ID, null);
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, '강제 Lock 해제에 실패했습니다.'));
+      } finally {
+          setCollaborationBusy(false);
+      }
+  };
+
+  /** Updates one non-owner participant role and reflects the confirmed server response. */
+  const handleUpdateMember = async (userId: string, role: 'ADMIN' | 'VIEWER') => {
+      if (!projectInfo?.id || projectRole !== 'OWNER') return;
+      try {
+          const updated = await collaborationApi.updateMemberRole(projectInfo.id, userId, role);
+          setProjectMembers(current => current.map(member => (member.user.id || member.user.email) === userId ? updated : member));
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, '참여자 역할을 변경하지 못했습니다.'));
+      }
+  };
+
+  /** Removes one non-owner participant after server authorization. */
+  const handleRemoveMember = async (userId: string) => {
+      if (!projectInfo?.id || projectRole !== 'OWNER') return;
+      try {
+          await collaborationApi.removeMember(projectInfo.id, userId);
+          setProjectMembers(current => current.filter(member => (member.user.id || member.user.email) !== userId));
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, '참여자를 제거하지 못했습니다.'));
+      }
+  };
+
+  /** Adds a registered user directly with the owner's selected project role. */
+  const handleAddMember = async (email: string, role: 'ADMIN' | 'VIEWER') => {
+      if (!projectInfo?.id || projectRole !== 'OWNER') return;
+      setCollaborationBusy(true);
+      setCollaborationError(null);
+      try {
+          const added = await collaborationApi.addMember(projectInfo.id, email, role);
+          setProjectMembers(current => [...current.filter(member => member.user.id !== added.user.id), added]);
+          showToast(`${email} participant was added.`, 'success');
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, 'The participant could not be added.'));
+      } finally {
+          setCollaborationBusy(false);
+      }
+  };
+
+  /** Approves one pending membership request and moves the applicant into the participant list. */
+  const handleApproveApplication = async (applicationId: string) => {
+      if (!projectInfo?.id || projectRole !== 'OWNER') return;
+      setCollaborationBusy(true);
+      setCollaborationError(null);
+      try {
+          const member = await collaborationApi.approveMembershipApplication(projectInfo.id, applicationId);
+          setMembershipApplications(current => current.filter(application => application.id !== applicationId));
+          setProjectMembers(current => [...current.filter(item => item.user.id !== member.user.id), member]);
+          showToast('The membership application was approved.', 'success');
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, 'The membership application could not be approved.'));
+      } finally {
+          setCollaborationBusy(false);
+      }
+  };
+
+  /** Rejects one pending membership request and removes it from the owner's queue. */
+  const handleRejectApplication = async (applicationId: string) => {
+      if (!projectInfo?.id || projectRole !== 'OWNER') return;
+      setCollaborationBusy(true);
+      setCollaborationError(null);
+      try {
+          await collaborationApi.rejectMembershipApplication(projectInfo.id, applicationId);
+          setMembershipApplications(current => current.filter(application => application.id !== applicationId));
+          showToast('The membership application was rejected.', 'success');
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, 'The membership application could not be rejected.'));
+      } finally {
+          setCollaborationBusy(false);
+      }
+  };
+
+  /** Submits a share-code membership application for owner review. */
+  const handleJoinProject = async (code: string) => {
+      setCollaborationBusy(true);
+      setCollaborationError(null);
+      try {
+          await collaborationApi.joinProject(code);
+          setCollaborationError(null);
+          showToast('Your project participation request was submitted.', 'success');
+      } catch (error) {
+          setCollaborationError(getApiErrorMessage(error, '공유코드로 프로젝트에 참여하지 못했습니다.'));
+      } finally {
+          setCollaborationBusy(false);
       }
   };
 
@@ -284,9 +1086,9 @@ export default function App() {
       if (selectedNodeIds.size > 0) {
           const node = activeDiagram.NODES.find(n => n.ID === Array.from(selectedNodeIds)[0]);
           if (node) {
-              if (type === 'fill') initialColor = node.BACKGROUND_COLOR || initialColor;
+              if (type === 'fill') initialColor = node.NAME_FILL_COLOR || node.BACKGROUND_COLOR || initialColor;
               if (type === 'stroke') initialColor = node.BORDER_COLOR || initialColor;
-              if (type === 'text') initialColor = node.TEXT_COLOR || initialColor;
+              if (type === 'text') initialColor = node.NAME_TEXT_COLOR || node.TEXT_COLOR || initialColor;
           }
       } else if (selectedLinkIds.size > 0 && type === 'stroke') {
            const link = activeDiagram.LINKS.find(l => l.ID === Array.from(selectedLinkIds)[0]);
@@ -308,9 +1110,9 @@ export default function App() {
               else setDefaultTextColor(color);
 
               if (selectedNodeIds.size > 0) {
-                  if (type === 'fill') selectedNodeIds.forEach(id => updateNode(id, { BACKGROUND_COLOR: color }));
+                  if (type === 'fill') selectedNodeIds.forEach(id => updateNode(id, { BACKGROUND_COLOR: color, NAME_FILL_COLOR: color }));
                   else if (type === 'stroke') selectedNodeIds.forEach(id => updateNode(id, { BORDER_COLOR: color })); 
-                  else if (type === 'text') selectedNodeIds.forEach(id => updateNode(id, { TEXT_COLOR: color }));
+                  else if (type === 'text') selectedNodeIds.forEach(id => updateNode(id, { TEXT_COLOR: color, NAME_TEXT_COLOR: color }));
               } else if (selectedLinkIds.size > 0) {
                   if (type === 'stroke') selectedLinkIds.forEach(id => updateLink(id, { COLOR: color })); 
               } else if (selectedRoleId) {
@@ -334,6 +1136,10 @@ export default function App() {
 
   /** Adds a dropped object with the current toolbar border defaults. */
   const handleDropNode = (nodeData: NodeData, x: number, y: number) => {
+      if (diagramContainsObject(activeDiagram, nodeData)) {
+          showToast('동일한 Process Object가 현재 Process Map에 이미 사용 중입니다.', 'warning');
+          return;
+      }
       const newNode: NodeData = {
           ...nodeData,
           ID: generateId('node'),
@@ -345,6 +1151,12 @@ export default function App() {
            ...(defaultFillColor ? { BACKGROUND_COLOR: defaultFillColor } : {}),
            ...(defaultStrokeColor ? { BORDER_COLOR: defaultStrokeColor } : {}),
            ...(defaultTextColor ? { TEXT_COLOR: defaultTextColor } : {}),
+           ...(nodeData.TYPE === NodeType.UNIT_PROCESS ? {
+             NAME_FILL_COLOR: lastSelectedObjectColors?.NAME_FILL_COLOR ?? defaultFillColor ?? nodeData.NAME_FILL_COLOR,
+             NAME_TEXT_COLOR: lastSelectedObjectColors?.NAME_TEXT_COLOR ?? defaultTextColor ?? nodeData.NAME_TEXT_COLOR,
+             PROCESS_ID_FILL_COLOR: lastSelectedObjectColors?.PROCESS_ID_FILL_COLOR ?? defaultFillColor ?? nodeData.PROCESS_ID_FILL_COLOR,
+             PROCESS_ID_TEXT_COLOR: lastSelectedObjectColors?.PROCESS_ID_TEXT_COLOR ?? defaultTextColor ?? nodeData.PROCESS_ID_TEXT_COLOR,
+           } : {}),
        };
       
       updateDiagram({ NODES: [...activeDiagram.NODES, newNode] });
@@ -412,6 +1224,8 @@ export default function App() {
   };
 
   const updateDiagram = (updates: Partial<DiagramData>) => {
+    if (isMapReadOnly) return;
+    if ((updates.NAME !== undefined || updates.MAP_NAME_STYLE !== undefined) && projectRole !== 'OWNER') return;
     const newDiagrams = [...diagrams];
     const idx = diagrams.findIndex(d => d.ID === activeDiagram.ID);
     if (idx >= 0) {
@@ -421,6 +1235,7 @@ export default function App() {
   };
 
   const updateDiagramById = (id: string, updates: Partial<DiagramData>) => {
+      if (isMapReadOnly) return;
       setDiagrams(prev => prev.map(d => d.ID === id ? { ...d, ...updates } : d));
   };
   
@@ -434,6 +1249,7 @@ export default function App() {
     const handleKeyDown = (e: KeyboardEvent) => {
         const target = e.target as HTMLElement;
         if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) return;
+        if (isMapReadOnly) return;
 
         if (selectedLinkIds.size === 1) {
             const linkId = Array.from(selectedLinkIds)[0];
@@ -498,17 +1314,40 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedLinkIds, selectedNodeIds, activeDiagram, updateLink]);
+  }, [selectedLinkIds, selectedNodeIds, activeDiagram, updateLink, isMapReadOnly]);
 
   /** Reorders Process Maps while preserving each map's stable identifier and active selection. */
-  const reorderDiagrams = (fromIndex: number, toIndex: number) => {
+  const reorderDiagrams = async (fromIndex: number, toIndex: number) => {
       const newDiagrams = [...diagrams];
       const [moved] = newDiagrams.splice(fromIndex, 1);
       newDiagrams.splice(toIndex, 0, moved);
       setDiagrams(newDiagrams);
+      if (!user) return;
+      if (!collaborationEnabled || !projectInfo?.id) {
+          setDiagrams(diagrams);
+          showToast('서버 프로젝트를 불러온 후 Map 순서를 변경할 수 있습니다.', 'warning');
+          return;
+      }
+      try {
+          await collaborationApi.reorderMaps(projectInfo.id, newDiagrams.map(diagram => diagram.ID));
+          setLastSavedSnapshot(previous => updateWorkspaceSnapshot(previous, saved => ({
+              ...saved,
+              diagrams: reorderSavedDiagrams(saved.diagrams, newDiagrams.map(diagram => diagram.ID)),
+          })));
+      } catch (error) {
+          setDiagrams(diagrams);
+          showToast(getApiErrorMessage(error, 'Process Map 순서를 저장하지 못했습니다.'), 'error');
+      }
   };
 
-  const duplicateDiagram = (diagramId: string) => {
+  /** Applies the OWNER-controlled Map Name presentation to every page in the project. */
+  const updateSharedMapNameStyle = (updates: Partial<NonNullable<DiagramData['MAP_NAME_STYLE']>>) => {
+      if (isMapReadOnly || projectRole !== 'OWNER') return;
+      const shared = { ...getMapNameStyle(activeDiagram.MAP_NAME_STYLE), ...updates };
+      setDiagrams(current => current.map(diagram => ({ ...diagram, MAP_NAME_STYLE: { ...shared } })));
+  };
+
+  const duplicateDiagram = async (diagramId: string) => {
       const sourceDiagram = diagrams.find(d => d.ID === diagramId);
       if (!sourceDiagram) return;
 
@@ -528,21 +1367,71 @@ export default function App() {
           return { ...l, ID: lid, SOURCE_ID: idMap.get(l.SOURCE_ID) || l.SOURCE_ID, TARGET_ID: idMap.get(l.TARGET_ID) || l.TARGET_ID, PARENT_ID: (l.PARENT_ID && idMap.has(l.PARENT_ID)) ? idMap.get(l.PARENT_ID)! : l.PARENT_ID };
       });
 
-      const newDiagram: DiagramData = {
+      let newDiagram: DiagramData = {
           ...sourceDiagram, ID: newId, NAME: `${sourceDiagram.NAME} (Copy)`, NODES: newNodes, LINKS: newLinks, ROLES: newRoles, PHASES: newPhases
       };
 
       const sourceIndex = diagrams.findIndex(d => d.ID === diagramId);
+      if (user) {
+          if (!collaborationEnabled || !projectInfo?.id) {
+              showToast('서버 프로젝트를 불러온 후 Map을 복제할 수 있습니다.', 'warning');
+              return;
+          }
+          try {
+              const created = await collaborationApi.createMap(projectInfo.id, newDiagram, sourceIndex + 1);
+              newDiagram = created.diagram;
+              if (created.version !== undefined) setMapVersions(current => ({ ...current, [created.diagram.ID]: created.version! }));
+          } catch (error) {
+              showToast(getApiErrorMessage(error, 'Process Map을 복제하지 못했습니다.'), 'error');
+              return;
+          }
+      }
       const newDiagrams = [...diagrams];
       newDiagrams.splice(sourceIndex + 1, 0, newDiagram);
       setDiagrams(newDiagrams);
-      setActiveDiagramId(newId);
+      setActiveDiagramId(newDiagram.ID);
+      if (user && projectInfo?.id) {
+          setLastSavedSnapshot(previous => updateWorkspaceSnapshot(previous, saved => ({
+              ...saved,
+              diagrams: [
+                  ...reorderSavedDiagrams(saved.diagrams, newDiagrams.map(diagram => diagram.ID)),
+                  ...(saved.diagrams.some(diagram => diagram.ID === newDiagram.ID) ? [] : [newDiagram]),
+              ].sort((left, right) => newDiagrams.findIndex(diagram => diagram.ID === left.ID) - newDiagrams.findIndex(diagram => diagram.ID === right.ID)),
+          })));
+          try {
+              const lock = await collaborationApi.acquireMapLock(projectInfo.id, newDiagram.ID, clientSessionId);
+              updateMapLock(newDiagram.ID, lock);
+              lastPublishedDiagramRef.current = JSON.stringify(newDiagram);
+          } catch (error) {
+              setCollaborationError(getApiErrorMessage(error, '복제한 Process Map의 Lock을 획득하지 못했습니다.'));
+          }
+      }
   };
 
-  const deleteDiagram = (id: string) => {
+  const deleteDiagram = async (id: string) => {
       if (diagrams.length <= 1) { alert("Cannot delete the only remaining Process Map."); return; }
+      if (user) {
+          if (!collaborationEnabled || !projectInfo?.id) {
+              showToast('서버 프로젝트를 불러온 후 Map을 삭제할 수 있습니다.', 'warning');
+              return;
+          }
+          try {
+              await collaborationApi.deleteMap(projectInfo.id, id);
+          } catch (error) {
+              showToast(getApiErrorMessage(error, 'Process Map을 삭제하지 못했습니다.'), 'error');
+              return;
+          }
+      }
       const newDiagrams = diagrams.filter(d => d.ID !== id);
       setDiagrams(newDiagrams);
+      setMapVersions(current => Object.fromEntries(Object.entries(current).filter(([mapId]) => mapId !== id)));
+      if (user && projectInfo) {
+          setLastSavedSnapshot(previous => updateWorkspaceSnapshot(previous, saved => ({
+              ...saved,
+              diagrams: saved.diagrams.filter(diagram => diagram.ID !== id),
+          })));
+      }
+      updateMapLock(id, null);
       if (activeDiagramId === id) { setActiveDiagramId(newDiagrams[0].ID); setCurrentViewId(null); setViewStack([]); }
   };
 
@@ -572,7 +1461,8 @@ export default function App() {
       setIsActorManagerOpen(true);
   };
 
-  const createDiagramWithActors = (selectedRoleNames: Set<string>) => {
+  /** Creates a Process Map whose selected leaf actors initially share the full paper height. */
+  const createDiagramWithActors = async (selectedRoleNames: Set<string>) => {
       const raw = getGlobalRoleHierarchy();
       const rolesToCreate: Role[] = [];
       const nameToRoleMap = new Map<string, Role>();
@@ -581,7 +1471,7 @@ export default function App() {
           const globalDef = raw[name];
           const newRole: Role = {
               ID: generateId('role'), NAME: name, HEIGHT: 150, ORDER: idx,
-              COLOR: globalDef?.color, TEXT_COLOR: globalDef?.textColor, PARENT_ID: null
+              SIZE_ADJUSTED: false, COLOR: globalDef?.color, TEXT_COLOR: globalDef?.textColor, PARENT_ID: null
           };
           nameToRoleMap.set(name, newRole);
           rolesToCreate.push(newRole);
@@ -595,9 +1485,24 @@ export default function App() {
           }
       });
 
-      const newMap: DiagramData = {
-          ID: generateId('map'), NAME: 'New Process Map', DESCRIPTION: '', NODES: [], LINKS: [], ROLES: rolesToCreate, PHASES: [], PAPER_SIZE: DEFAULT_PAPER_SIZE
-      };
+      let newMap = normalizeAutomaticLayout({
+          ID: generateId('map'), NAME: 'New Process Map', DESCRIPTION: '', NODES: [], LINKS: [], ROLES: rolesToCreate, PHASES: [], PAPER_SIZE: DEFAULT_PAPER_SIZE,
+          MAP_NAME_STYLE: { ...getMapNameStyle(activeDiagram.MAP_NAME_STYLE) },
+      });
+      if (user) {
+          if (!collaborationEnabled || !projectInfo?.id) {
+              showToast('서버 프로젝트를 불러온 후 Map을 생성할 수 있습니다.', 'warning');
+              return;
+          }
+          try {
+              const created = await collaborationApi.createMap(projectInfo.id, newMap, diagrams.length);
+              newMap = created.diagram;
+              if (created.version !== undefined) setMapVersions(current => ({ ...current, [created.diagram.ID]: created.version! }));
+          } catch (error) {
+              showToast(getApiErrorMessage(error, 'Process Map을 생성하지 못했습니다.'), 'error');
+              return;
+          }
+      }
       
       const newDiagrams = [...diagrams, newMap];
       setDiagrams(newDiagrams);
@@ -605,6 +1510,21 @@ export default function App() {
       setCurrentViewId(null);
       setViewStack([]);
       setIsMapActorModalOpen(false);
+      if (user && projectInfo?.id) {
+          setLastSavedSnapshot(previous => updateWorkspaceSnapshot(previous, saved => ({
+              ...saved,
+              diagrams: [...saved.diagrams, newMap],
+          })));
+      }
+      if (user && projectInfo?.id && realtimeStatus === 'CONNECTED') {
+          try {
+              const lock = await collaborationApi.acquireMapLock(projectInfo.id, newMap.ID, clientSessionId);
+              updateMapLock(newMap.ID, lock);
+              lastPublishedDiagramRef.current = JSON.stringify(newMap);
+          } catch (error) {
+              setCollaborationError(getApiErrorMessage(error, '새 Process Map의 Lock을 획득하지 못했습니다.'));
+          }
+      }
   };
 
   const handleMasterToggle = (name: string) => {
@@ -722,7 +1642,7 @@ export default function App() {
               const def = masterRoles[name];
               const newRole: Role = {
                   ID: generateId('role'), NAME: name, HEIGHT: 150, ORDER: nextRoles.length,
-                  COLOR: def?.color || '#f3f4f6', TEXT_COLOR: def?.textColor || '#000000', PARENT_ID: null
+                  SIZE_ADJUSTED: false, COLOR: def?.color || '#f3f4f6', TEXT_COLOR: def?.textColor || '#000000', PARENT_ID: null
               };
               nextRoles.push(newRole);
               nameToRoleMap.set(name, newRole);
@@ -741,7 +1661,16 @@ export default function App() {
           siblingOrder.set(parentKey, r.ORDER + 1);
       });
 
-      const finalDiagrams = updatedDiagrams.map(d => d.ID === activeDiagramId ? { ...d, ROLES: nextRoles } : d);
+      const previousLeafIds = getLeafRolesInDisplayOrder(currentDiagram.ROLES).map(role => role.ID).join('|');
+      const nextLeafIds = getLeafRolesInDisplayOrder(nextRoles).map(role => role.ID).join('|');
+      const paper = getPaperDimensions(currentDiagram.PAPER_SIZE);
+      const availableHeight = paper.height
+        - getMapNameContentOffset(currentDiagram.MAP_NAME_STYLE)
+        - (visiblePhases.length > 0 ? (currentDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT) : 0);
+      const appliedRoles = previousLeafIds === nextLeafIds
+          ? nextRoles
+          : distributeRoleHeights(nextRoles, availableHeight);
+      const finalDiagrams = updatedDiagrams.map(d => d.ID === activeDiagramId ? { ...d, ROLES: appliedRoles } : d);
       setDiagrams(finalDiagrams);
       setIsActorManagerOpen(false);
   };
@@ -903,6 +1832,9 @@ export default function App() {
     if (type === NodeType.UNIT_PROCESS) { height = noId ? 30 : 50; }
     if (type === NodeType.TEXT_INPUT) { height = 20; }
 
+    const inheritedFillColor = defaultFillColor ?? (type === NodeType.TEXT_INPUT ? 'transparent' : (type === NodeType.TEXT_OUTPUT ? '#ffffff' : undefined));
+    const inheritedStrokeColor = defaultStrokeColor ?? (type === NodeType.TEXT_INPUT ? 'transparent' : undefined);
+    const inheritedTextColor = defaultTextColor ?? undefined;
     const newNode: NodeData = {
       ID: generateId('node'), TYPE: type, PARENT_ID: currentViewId, X: x, Y: y, WIDTH: width, HEIGHT: height,
       LABEL: type === NodeType.UNIT_PROCESS ? 'New Process' : 
@@ -911,9 +1843,17 @@ export default function App() {
              type === NodeType.TEXT_INPUT ? 'Text Input' : type === NodeType.TEXT_OUTPUT ? 'New Output' : 'New Object',
       PROCESS_ID: (type === NodeType.UNIT_PROCESS && !noId) ? 'P-New' : undefined,
       HELP_VISIBLE: type === NodeType.HELP ? false : undefined,
-      BACKGROUND_COLOR: defaultFillColor ?? (type === NodeType.TEXT_INPUT ? 'transparent' : (type === NodeType.TEXT_OUTPUT ? '#ffffff' : undefined)),
-      BORDER_COLOR: defaultStrokeColor ?? (type === NodeType.TEXT_INPUT ? 'transparent' : undefined),
-      TEXT_COLOR: defaultTextColor ?? undefined,
+      BACKGROUND_COLOR: inheritedFillColor,
+      BORDER_COLOR: inheritedStrokeColor,
+      TEXT_COLOR: inheritedTextColor,
+      NAME_FILL_COLOR: type === NodeType.UNIT_PROCESS ? (lastSelectedObjectColors?.NAME_FILL_COLOR ?? inheritedFillColor) : undefined,
+      NAME_TEXT_COLOR: type === NodeType.UNIT_PROCESS ? (lastSelectedObjectColors?.NAME_TEXT_COLOR ?? inheritedTextColor) : undefined,
+      PROCESS_ID_FILL_COLOR: type === NodeType.UNIT_PROCESS && !noId
+        ? (lastSelectedObjectColors?.PROCESS_ID_FILL_COLOR ?? inheritedFillColor)
+        : undefined,
+      PROCESS_ID_TEXT_COLOR: type === NodeType.UNIT_PROCESS && !noId
+        ? (lastSelectedObjectColors?.PROCESS_ID_TEXT_COLOR ?? inheritedTextColor)
+        : undefined,
       BORDER_STYLE: defaultLineStyle,
       BORDER_WIDTH: defaultLineWidth
     };
@@ -987,13 +1927,15 @@ export default function App() {
   };
 
   /** Creates a connector using the current toolbar line defaults. */
-  const addLink = (sourceId: string, targetId: string) => {
+  const addLink = (sourceId: string, targetId: string, sourceAnchor?: Coordinates, targetAnchor?: Coordinates) => {
     const newLink: LinkData = {
       ID: generateId('link'), 
       SOURCE_ID: sourceId, 
       TARGET_ID: targetId, 
       PARENT_ID: currentViewId, 
       ...DEFAULT_NEW_LINK,
+      SOURCE_ANCHOR: sourceAnchor,
+      TARGET_ANCHOR: targetAnchor,
       STYLE: defaultLineStyle,
       LINE_WIDTH: defaultLineWidth,
       COLOR: defaultStrokeColor ?? DEFAULT_NEW_LINK.COLOR,
@@ -1010,8 +1952,10 @@ export default function App() {
       setSelectedLinkIds(new Set());
   };
 
+  /** Updates one role and records explicit height edits as manual sizing. */
   const updateRole = (id: string, updates: Partial<Role>) => {
-    const newRoles = activeDiagram.ROLES.map(r => r.ID === id ? { ...r, ...updates } : r);
+    const adjustedUpdates = updates.HEIGHT === undefined ? updates : { ...updates, SIZE_ADJUSTED: true };
+    const newRoles = activeDiagram.ROLES.map(r => r.ID === id ? { ...r, ...adjustedUpdates } : r);
     updateDiagram({ ROLES: newRoles });
   };
 
@@ -1032,30 +1976,55 @@ export default function App() {
       updateDiagram({ ROLES: roles });
   };
 
+  /** Deletes a role subtree and refills the paper when the remaining lanes are automatic. */
   const deleteRole = (id: string) => {
       const toDelete = new Set<string>([id]);
       const findChildren = (pid: string) => { activeDiagram.ROLES.forEach(r => { if (r.PARENT_ID === pid) { toDelete.add(r.ID); findChildren(r.ID); } }); };
       findChildren(id);
-      updateDiagram({ ROLES: activeDiagram.ROLES.filter(r => !toDelete.has(r.ID)) });
+      const remainingRoles = activeDiagram.ROLES.filter(r => !toDelete.has(r.ID));
+      const remainingLeaves = getLeafRolesInDisplayOrder(remainingRoles);
+      const paper = getPaperDimensions(activeDiagram.PAPER_SIZE);
+      const availableHeight = paper.height
+        - getMapNameContentOffset(activeDiagram.MAP_NAME_STYLE)
+        - (visiblePhases.length > 0 ? (activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT) : 0);
+      updateDiagram({
+          ROLES: remainingLeaves.some(role => role.SIZE_ADJUSTED === true)
+              ? remainingRoles
+              : distributeRoleHeights(remainingRoles, availableHeight),
+      });
   };
 
+  /** Adds a phase and redistributes its sibling row evenly across the paper width. */
   const addPhase = (name: string) => {
       if (!name.trim()) return;
-      // Add currentViewId as PARENT_ID to support nested phases
       const newPhase: Phase = { 
           ID: generateId('phase'), 
           NAME: name, 
           WIDTH: 200, 
+          SIZE_ADJUSTED: false,
           HEIGHT: DEFAULT_PHASE_HEIGHT, 
           ORDER: visiblePhases.length,
           PARENT_ID: currentViewId 
       };
-      updateDiagram({ PHASES: [...(activeDiagram.PHASES || []), newPhase] });
+      const allPhases = [...(activeDiagram.PHASES || []), newPhase];
+      const siblingIds = new Set([...visiblePhases.map(phase => phase.ID), newPhase.ID]);
+      const paper = getPaperDimensions(activeDiagram.PAPER_SIZE);
+      const resizedPhases = distributePhaseWidths(allPhases, siblingIds, paper.width - getRoleHeaderWidth(activeDiagram.ROLES));
+      const leafRoles = getLeafRolesInDisplayOrder(activeDiagram.ROLES);
+      const resizedRoles = leafRoles.some(role => role.SIZE_ADJUSTED === true)
+          ? activeDiagram.ROLES
+          : distributeRoleHeights(
+              activeDiagram.ROLES,
+              paper.height - getMapNameContentOffset(activeDiagram.MAP_NAME_STYLE) - (activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT),
+          );
+      updateDiagram({ PHASES: resizedPhases, ROLES: resizedRoles });
       setNewPhaseName('');
   };
 
+  /** Updates one phase and records explicit width edits as manual sizing. */
   const updatePhase = (id: string, updates: Partial<Phase>) => {
-      const newPhases = (activeDiagram.PHASES || []).map(p => p.ID === id ? { ...p, ...updates } : p);
+      const adjustedUpdates = updates.WIDTH === undefined ? updates : { ...updates, SIZE_ADJUSTED: true };
+      const newPhases = (activeDiagram.PHASES || []).map(p => p.ID === id ? { ...p, ...adjustedUpdates } : p);
       updateDiagram({ PHASES: newPhases });
   };
 
@@ -1068,11 +2037,11 @@ export default function App() {
           leafRoles.map(role => ({ id: role.ID, size: role.HEIGHT, minimum: 50 })),
           id,
           requestedHeight,
-          paper.height - phaseHeaderHeight,
+          paper.height - getMapNameContentOffset(activeDiagram.MAP_NAME_STYLE) - phaseHeaderHeight,
       );
       const resizedRoles = activeDiagram.ROLES.map(role => {
           const resizedHeight = roleHeights.get(role.ID);
-          return resizedHeight === undefined ? role : { ...role, HEIGHT: resizedHeight };
+          return resizedHeight === undefined ? role : { ...role, HEIGHT: resizedHeight, SIZE_ADJUSTED: true };
       });
 
       updateDiagram({ ROLES: resizedRoles });
@@ -1090,7 +2059,7 @@ export default function App() {
       );
       const resizedPhases = (activeDiagram.PHASES || []).map(phase => {
           const resizedWidth = phaseWidths.get(phase.ID);
-          return resizedWidth === undefined ? phase : { ...phase, WIDTH: resizedWidth };
+          return resizedWidth === undefined ? phase : { ...phase, WIDTH: resizedWidth, SIZE_ADJUSTED: true };
       });
 
       updateDiagram({ PHASES: resizedPhases });
@@ -1107,7 +2076,7 @@ export default function App() {
       const resizedSegments = resizeBoundedSegments(verticalSegments, PHASE_HEADER_SEGMENT_ID, requestedHeight, paper.height);
       const resizedRoles = activeDiagram.ROLES.map(role => {
           const resizedHeight = resizedSegments.get(role.ID);
-          return resizedHeight === undefined ? role : { ...role, HEIGHT: resizedHeight };
+          return resizedHeight === undefined ? role : { ...role, HEIGHT: resizedHeight, SIZE_ADJUSTED: true };
       });
 
       updateDiagram({
@@ -1120,17 +2089,27 @@ export default function App() {
   const handlePaperSizeChange = (paperSize: DiagramData['PAPER_SIZE']) => {
       if (!paperSize) return;
       const paper = getPaperDimensions(paperSize);
-      const phaseWidths = fitBoundedSegments(
-          visiblePhases.map(phase => ({ id: phase.ID, size: phase.WIDTH, minimum: 50 })),
-          paper.width - getRoleHeaderWidth(activeDiagram.ROLES),
-      );
+      const phaseSegments = visiblePhases.map(phase => ({ id: phase.ID, size: phase.WIDTH, minimum: 50 }));
+      const phaseWidths = visiblePhases.some(phase => phase.SIZE_ADJUSTED === true)
+          ? fitBoundedSegments(phaseSegments, paper.width - getRoleHeaderWidth(activeDiagram.ROLES))
+          : distributeSegmentsEvenly(phaseSegments, paper.width - getRoleHeaderWidth(activeDiagram.ROLES));
       const leafRoles = getLeafRolesInDisplayOrder(activeDiagram.ROLES);
       const hasPhases = visiblePhases.length > 0;
       const verticalSegments = [
           ...(hasPhases ? [{ id: PHASE_HEADER_SEGMENT_ID, size: activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT, minimum: 30 }] : []),
           ...leafRoles.map(role => ({ id: role.ID, size: role.HEIGHT, minimum: 50 })),
       ];
-      const fittedVerticalSegments = fitBoundedSegments(verticalSegments, paper.height);
+      const fittedVerticalSegments = leafRoles.some(role => role.SIZE_ADJUSTED === true)
+          ? fitBoundedSegments(verticalSegments, paper.height)
+          : new Map([
+              ...(hasPhases ? [[PHASE_HEADER_SEGMENT_ID, activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT] as [string, number]] : []),
+              ...distributeSegmentsEvenly(
+                  leafRoles.map(role => ({ id: role.ID, size: role.HEIGHT, minimum: 50 })),
+                  paper.height
+                    - getMapNameContentOffset(activeDiagram.MAP_NAME_STYLE)
+                    - (hasPhases ? (activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT) : 0),
+              ),
+          ]);
       const resizedPhases = (activeDiagram.PHASES || []).map(phase => {
           const resizedWidth = phaseWidths.get(phase.ID);
           return resizedWidth === undefined ? phase : { ...phase, WIDTH: resizedWidth };
@@ -1168,9 +2147,42 @@ export default function App() {
       updateDiagram({ PHASES: newPhases });
   };
 
+  /** Deletes a phase and refills automatic phase and role segments within the paper. */
   const deletePhase = (id: string) => {
       const newPhases = (activeDiagram.PHASES || []).filter(p => p.ID !== id);
-      updateDiagram({ PHASES: newPhases });
+      const remainingVisiblePhases = visiblePhases.filter(phase => phase.ID !== id);
+      const paper = getPaperDimensions(activeDiagram.PAPER_SIZE);
+      const resizedPhases = remainingVisiblePhases.some(phase => phase.SIZE_ADJUSTED === true)
+          ? newPhases
+          : distributePhaseWidths(
+              newPhases,
+              new Set(remainingVisiblePhases.map(phase => phase.ID)),
+              paper.width - getRoleHeaderWidth(activeDiagram.ROLES),
+          );
+      const leafRoles = getLeafRolesInDisplayOrder(activeDiagram.ROLES);
+      const resizedRoles = leafRoles.some(role => role.SIZE_ADJUSTED === true)
+          ? activeDiagram.ROLES
+          : distributeRoleHeights(
+              activeDiagram.ROLES,
+              paper.height
+                - getMapNameContentOffset(activeDiagram.MAP_NAME_STYLE)
+                - (remainingVisiblePhases.length > 0 ? (activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT) : 0),
+          );
+      updateDiagram({ PHASES: resizedPhases, ROLES: resizedRoles });
+  };
+
+  /** Imports Process Map diagrams and normalizes segments that have no manual size history. */
+  const handleImport = (file: File) => {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+          try {
+              const imported = JSON.parse(event.target?.result as string);
+              if (Array.isArray(imported)) setDiagrams(applySharedMapNameStyle(imported).map(normalizeAutomaticLayout));
+          } catch (error) {
+              console.error('Invalid JSON', error);
+          }
+      };
+      reader.readAsText(file);
   };
 
   const handleAlign = (alignment: string) => {
@@ -1254,19 +2266,50 @@ export default function App() {
       setSelectedNodeIds(new Set()); setSelectedLinkIds(new Set()); setSelectedPhaseId(null); setSelectedRoleId(null);
   };
 
+  /** Downloads the active Process Map as a resolution-independent SVG file. */
   const handleDownloadSvg = () => {
-    const svgElement = document.getElementById('process-map-svg');
+    const svgElement = document.querySelector<SVGSVGElement>('#process-map-svg');
     if (!svgElement) return;
-    const serializer = new XMLSerializer();
-    let source = serializer.serializeToString(svgElement);
-    if (!source.match(/^<\?xml/)) { source = '<?xml version="1.0" standalone="no"?>\r\n' + source; }
-    const url = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(source);
-    const downloadLink = document.createElement("a");
-    downloadLink.href = url;
-    downloadLink.download = `${activeDiagram.NAME.replace(/\s+/g, '_')}.svg`;
-    document.body.appendChild(downloadLink);
-    downloadLink.click();
-    document.body.removeChild(downloadLink);
+    const paper = getPaperDimensions(activeDiagram.PAPER_SIZE || DEFAULT_PAPER_SIZE);
+    const source = serializeSvgForExport(svgElement, paper.width, paper.height);
+    downloadBlob(new Blob([source], { type: 'image/svg+xml;charset=utf-8' }), `${activeDiagram.NAME.replace(/\s+/g, '_')}.svg`);
+  };
+
+  /** Renders the active Process Map SVG into a PNG image download. */
+  const handleDownloadImage = () => {
+    const svgElement = document.querySelector<SVGSVGElement>('#process-map-svg');
+    if (!svgElement) return;
+    const paper = getPaperDimensions(activeDiagram.PAPER_SIZE || DEFAULT_PAPER_SIZE);
+    const source = serializeSvgForExport(svgElement, paper.width, paper.height);
+    const sourceUrl = URL.createObjectURL(new Blob([source], { type: 'image/svg+xml;charset=utf-8' }));
+    const image = new Image();
+
+    image.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = paper.width;
+      canvas.height = paper.height;
+      const context = canvas.getContext('2d');
+      if (!context) {
+        URL.revokeObjectURL(sourceUrl);
+        showToast('이미지 변환을 위한 Canvas를 생성하지 못했습니다.', 'error');
+        return;
+      }
+
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(sourceUrl);
+      canvas.toBlob(blob => {
+        if (blob) downloadBlob(blob, `${activeDiagram.NAME.replace(/\s+/g, '_')}.png`);
+        else showToast('PNG 이미지 생성에 실패했습니다.', 'error');
+      }, 'image/png');
+    };
+
+    image.onerror = () => {
+      URL.revokeObjectURL(sourceUrl);
+      showToast('SVG를 이미지로 변환하지 못했습니다.', 'error');
+    };
+    image.src = sourceUrl;
   };
 
   const handleContextMenu = (e: React.MouseEvent, type: 'CANVAS' | 'NODE' | 'LINK' | 'ROLE' | 'MINIMAP', id?: string) => {
@@ -1448,24 +2491,41 @@ export default function App() {
   const toolbarSelectedRole = activeDiagram.ROLES.find(role => role.ID === selectedRoleId);
   const activeToolbarLineStyle = toolbarSelectedNode?.BORDER_STYLE ?? toolbarSelectedLink?.STYLE ?? defaultLineStyle;
   const activeToolbarLineWidth = toolbarSelectedNode?.BORDER_WIDTH ?? toolbarSelectedLink?.LINE_WIDTH ?? defaultLineWidth;
-  const activeToolbarFillColor = toolbarSelectedNode?.BACKGROUND_COLOR ?? toolbarSelectedRole?.COLOR ?? defaultFillColor ?? '#ffffff';
+  const activeToolbarFillColor = toolbarSelectedNode?.NAME_FILL_COLOR ?? toolbarSelectedNode?.BACKGROUND_COLOR ?? toolbarSelectedRole?.COLOR ?? defaultFillColor ?? '#ffffff';
   const activeToolbarStrokeColor = toolbarSelectedNode?.BORDER_COLOR ?? toolbarSelectedLink?.COLOR ?? defaultStrokeColor ?? COLORS.nodeBorder;
-  const activeToolbarTextColor = toolbarSelectedNode?.TEXT_COLOR ?? toolbarSelectedRole?.TEXT_COLOR ?? defaultTextColor ?? '#1f2937';
+  const activeToolbarTextColor = toolbarSelectedNode?.NAME_TEXT_COLOR ?? toolbarSelectedNode?.TEXT_COLOR ?? toolbarSelectedRole?.TEXT_COLOR ?? defaultTextColor ?? '#1f2937';
+
+  /** Selects one Process Map without acquiring, releasing, or transferring another page's lease. */
+  const handleSelectDiagram = (id: string, openDetails = false) => {
+    if (id === activeDiagramId) {
+      if (openDetails) setIsSidebarOpen(true);
+      return;
+    }
+    setActiveDiagramId(id);
+    setCurrentViewId(null);
+    setViewStack([]);
+    setSelectedNodeIds(new Set());
+    setSelectedLinkIds(new Set());
+    setSelectedPhaseId(null);
+    setSelectedRoleId(null);
+    setIsObjectListMode(false);
+    if (openDetails) setIsSidebarOpen(true);
+  };
 
   return (
     <div className="flex flex-col h-screen overflow-hidden text-gray-800 font-sans select-none">
       <Toolbar 
         user={user}
-        projectInfo={projectInfo} currentTool={toolMode} onSetTool={setToolMode} onAddProcessMap={initAddDiagram} onManageActors={initActorManager} onManagePhases={() => setIsPhaseManagerOpen(true)} onAlign={handleAlign} 
-        onOpenColorPicker={handleToolbarColorAction}
+        projectInfo={projectInfo} currentTool={toolMode} onSetTool={mode => { if (!isMapReadOnly || mode === 'SELECT') setToolMode(mode); }} onAddProcessMap={initAddDiagram} onManageActors={isMapReadOnly ? () => showToast('읽기 전용 상태입니다.', 'warning') : initActorManager} onManagePhases={isMapReadOnly ? () => showToast('읽기 전용 상태입니다.', 'warning') : () => setIsPhaseManagerOpen(true)} onAlign={isMapReadOnly ? () => undefined : handleAlign}
+        onOpenColorPicker={isMapReadOnly ? () => showToast('읽기 전용 상태입니다.', 'warning') : handleToolbarColorAction}
         activeLineStyle={activeToolbarLineStyle}
         activeLineWidth={activeToolbarLineWidth}
         activeFillColor={activeToolbarFillColor}
         activeStrokeColor={activeToolbarStrokeColor}
         activeTextColor={activeToolbarTextColor}
         activeArrowShape={selectedLinkIds.size === 1 ? (activeDiagram.LINKS.find(l => l.ID === Array.from(selectedLinkIds)[0])?.END_MARKER || defaultArrowShape) : defaultArrowShape}
-        onLineStyleChange={handleLineStyleChange}
-        onLineWidthChange={handleLineWidthChange}
+        onLineStyleChange={isMapReadOnly ? () => undefined : handleLineStyleChange}
+        onLineWidthChange={isMapReadOnly ? () => undefined : handleLineWidthChange}
         onArrowShapeChange={(s) => {
             setDefaultArrowShape(s);
             selectedLinkIds.forEach(id => updateLink(id, { END_MARKER: s }));
@@ -1527,25 +2587,59 @@ export default function App() {
             node.click(); 
             node.remove(); 
         }}
-        onImport={(file) => { const reader = new FileReader(); reader.onload = (e) => { try { const json = JSON.parse(e.target?.result as string); if (Array.isArray(json)) setDiagrams(json); } catch(err) { console.error("Invalid JSON"); } }; reader.readAsText(file); }}
-        onDownloadImage={handleDownloadSvg} onSaveData={handleSaveData} onNewProject={() => setIsProjectFormOpen(true)} onEditProject={() => setIsProjectFormOpen(true)} onLoadProject={handleLoadProjectList} 
+        onImport={isMapReadOnly ? () => showToast('읽기 전용 상태에서는 가져올 수 없습니다.', 'warning') : handleImport}
+        onDownloadImage={handleDownloadImage} onDownloadSvg={handleDownloadSvg} onSaveData={handleSaveData} onNewProject={handleNewProjectRequest} onEditProject={collaborationEnabled && projectRole === 'VIEWER' ? () => showToast('VIEWER는 프로젝트 정보를 수정할 수 없습니다.', 'warning') : handleEditProjectRequest} onLoadProject={handleLoadProjectRequest} onManageParticipants={handleOpenParticipantManager}
         onLoginClick={() => setAuthModal({ isOpen: true, mode: 'LOGIN' })} onSignupClick={() => setAuthModal({ isOpen: true, mode: 'SIGNUP' })} onLogout={handleLogout}
         onEditUser={handleEditUser}
         isObjectListMode={isObjectListMode}
         onToggleObjectList={handleToggleObjectList}
+        editingDisabled={isMapReadOnly}
       />
+
+      {user && (
+        <CollaborationControls
+          enabled={collaborationEnabled}
+          open={isParticipantManagerOpen}
+          role={projectRole}
+          members={projectMembers}
+          applications={membershipApplications}
+          mapLock={activeMapLock}
+          realtimeStatus={realtimeStatus}
+          readOnly={isMapReadOnly}
+          ownsLock={ownsActiveMapLock}
+          busy={collaborationBusy}
+          error={collaborationError}
+          onRefresh={() => void refreshCollaboration()}
+          onClose={() => setIsParticipantManagerOpen(false)}
+          onAcquireLock={() => void handleAcquireMapLock()}
+          onReleaseLock={() => void handleReleaseMapLock()}
+          onForceReleaseLock={reason => void handleForceReleaseMapLock(reason)}
+          onUpdateMember={(userId, role) => void handleUpdateMember(userId, role)}
+          onRemoveMember={userId => void handleRemoveMember(userId)}
+          onAddMember={(email, role) => void handleAddMember(email, role)}
+          onApproveApplication={applicationId => void handleApproveApplication(applicationId)}
+          onRejectApplication={applicationId => void handleRejectApplication(applicationId)}
+          onJoinProject={code => void handleJoinProject(code)}
+        />
+      )}
       
       <div className="flex flex-1 overflow-hidden">
         <SidebarLeft 
           diagrams={diagrams} 
           activeDiagramId={activeDiagramId} 
-          onSelectDiagram={(id) => { setActiveDiagramId(id); setCurrentViewId(null); setViewStack([]); setSelectedNodeIds(new Set()); setSelectedLinkIds(new Set()); setSelectedPhaseId(null); setSelectedRoleId(null); setIsObjectListMode(false); }} 
-          onDoubleClickDiagram={(id) => { setActiveDiagramId(id); setIsSidebarOpen(true); setSelectedNodeIds(new Set()); setSelectedLinkIds(new Set()); setSelectedPhaseId(null); setSelectedRoleId(null); setIsObjectListMode(false); }}
-          onReorderDiagrams={reorderDiagrams} onContextMenu={(e, t, id) => handleContextMenu(e, t, id)} onUpdateDiagram={updateDiagramById} 
+          onSelectDiagram={id => void handleSelectDiagram(id)}
+          onDoubleClickDiagram={id => void handleSelectDiagram(id, true)}
+          onReorderDiagrams={isMapReadOnly ? () => undefined : reorderDiagrams} onContextMenu={(e, t, id) => { if (!isMapReadOnly) handleContextMenu(e, t, id); }} onUpdateDiagram={isMapReadOnly ? () => undefined : updateDiagramById}
+          onAddProcessMap={initAddDiagram}
+          staleDiagramIds={staleMapIds}
+          refreshingDiagramIds={refreshingMapIds}
+          onRefreshDiagram={mapId => void refreshProcessMap(mapId)}
+          mapLocks={mapLocks}
         />
         
         <Canvas 
           mapName={activeDiagram.NAME}
+          mapNameStyle={getMapNameStyle(activeDiagram.MAP_NAME_STYLE)}
           nodes={activeDiagram.NODES} links={activeDiagram.LINKS} roles={activeDiagram.ROLES} phases={visiblePhases} phaseHeight={activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT} paperSize={activeDiagram.PAPER_SIZE || DEFAULT_PAPER_SIZE} hideProcessIds={activeDiagram.HIDE_PROCESS_IDS}
           viewStack={viewStack} currentViewId={currentViewId} toolMode={toolMode} selectedNodeIds={selectedNodeIds} selectedLinkIds={selectedLinkIds} 
           onNodesMove={moveNodes} onNodeResize={resizeNode} onRoleResize={handleRoleResize} onRoleReorder={reorderRoles} onPhaseResize={handlePhaseResize} onPhaseHeightChange={handlePhaseHeightChange} onPaperSizeChange={handlePaperSizeChange}
@@ -1581,6 +2675,12 @@ export default function App() {
           }} 
           onDropNode={handleDropNode}
           showPhaseSeparators={activeDiagram.SHOW_PHASE_SEPARATORS}
+          readOnly={isMapReadOnly}
+          needsRefresh={staleMapIds.has(activeDiagram.ID)}
+          refreshing={refreshingMapIds.has(activeDiagram.ID)}
+          onRefresh={() => void refreshProcessMap(activeDiagram.ID)}
+          onMapNameStyleChange={updateSharedMapNameStyle}
+          canDragMapName={projectRole === 'OWNER' && !isMapReadOnly}
         />
         
         <SidebarRight 
@@ -1590,6 +2690,8 @@ export default function App() {
             selectedRole={selectedRoleId ? activeDiagram.ROLES.find(r => r.ID === selectedRoleId) || null : null}
             activeDiagram={activeDiagram} isOpen={isSidebarOpen} onClose={() => { setIsSidebarOpen(false); setIsObjectListMode(false); }} 
             onUpdateNode={updateNode} onUpdateLink={updateLink} onUpdatePhase={updatePhase} onUpdateRole={updateRole} onUpdateDiagram={updateDiagram} 
+            onUpdateMapNameStyle={updateSharedMapNameStyle}
+            canEditMapName={projectRole === 'OWNER' && !isMapReadOnly}
             onDelete={() => { 
                 if (selectedNodeIds.size > 0) selectedNodeIds.forEach(id => deleteNode(id)); 
                 else if (selectedLinkIds.size > 0) selectedLinkIds.forEach(id => deleteLink(id)); 
@@ -1598,18 +2700,44 @@ export default function App() {
                 else if (selectedNodeIds.size === 0 && selectedLinkIds.size === 0 && !selectedPhaseId && !selectedRoleId) { if (confirm('Delete Map?')) deleteDiagram(activeDiagramId); }
             }}
             isObjectListMode={isObjectListMode}
-            allProjectNodes={allProjectNodes}
+            objectLibraryItems={objectLibraryItems}
+            processMapOptions={objectLibraryProcessMaps}
+            onNavigateToDiagram={diagramId => handleSelectDiagram(diagramId, true)}
+            readOnly={isMapReadOnly}
         />
       </div>
 
-      {contextMenu.visible && <ContextMenu x={contextMenu.x} y={contextMenu.y} items={getContextMenuOptions()} onClose={() => setContextMenu({ ...contextMenu, visible: false })} />}
+      {contextMenu.visible && !isMapReadOnly && <ContextMenu x={contextMenu.x} y={contextMenu.y} items={getContextMenuOptions()} onClose={() => setContextMenu({ ...contextMenu, visible: false })} />}
 
-      <ProjectFormModal title="Project Info" isOpen={isProjectFormOpen} onClose={() => setIsProjectFormOpen(false)} onSave={projectInfo ? handleUpdateProject : handleCreateProject} initialData={projectInfo} />
+      <ProjectFormModal title={projectFormMode === 'CREATE' ? 'New Project' : 'Project Info'} isOpen={isProjectFormOpen} onClose={() => setIsProjectFormOpen(false)} onSave={projectFormMode === 'CREATE' ? handleCreateProject : handleUpdateProject} initialData={projectFormMode === 'CREATE' ? null : projectInfo} />
       <ProjectListModal isOpen={isProjectListOpen} onClose={() => setIsProjectListOpen(false)} projects={projectList} onSelect={handleLoadProjectDetail} isLoading={isProjectListLoading} loadingProjectId={loadingProjectId} error={projectListError} onRetry={handleLoadProjectList} />
-      <AuthModal initialMode={authModal.mode} isOpen={authModal.isOpen} onClose={() => setAuthModal({ ...authModal, isOpen: false })} onLogin={handleLogin} onSignup={handleSignup} onOAuthLogin={handleOAuthLogin} canClose={Boolean(user)} />
+      <AuthModal initialMode={authModal.mode} isOpen={authModal.isOpen} onClose={() => setAuthModal({ ...authModal, isOpen: false })} onLogin={handleLogin} onSignup={handleSignup} canClose={Boolean(user)} />
       
       <UserEditModal isOpen={userEditModalOpen} onClose={() => setUserEditModalOpen(false)} user={user} onSave={handleSaveUserInfo} />
       <ColorPickerModal isOpen={colorPickerState.isOpen} onClose={() => setColorPickerState({ ...colorPickerState, isOpen: false })} initialColor={colorPickerState.initialColor} title={colorPickerState.title} onSelect={colorPickerState.onApply} />
+
+      {isAuthBootstrapping && <div className="fixed inset-0 z-[13000] flex items-center justify-center bg-slate-950 text-sm font-semibold text-white">Restoring your secure session…</div>}
+
+      {toast && (
+        <div role={toast.type === 'error' ? 'alert' : 'status'} aria-live="polite" className={`fixed bottom-5 right-5 z-[12000] flex min-w-[320px] max-w-md items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold shadow-2xl ${toast.type === 'success' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : toast.type === 'warning' ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-red-200 bg-red-50 text-red-800'}`}>
+          {toast.type === 'success' ? <CheckCircle2 size={20} className="shrink-0" /> : <AlertCircle size={20} className="shrink-0" />}
+          <span className="flex-1">{toast.message}</span>
+          {toast.onAction && toast.actionLabel && (
+            <button
+              type="button"
+              onClick={() => {
+                const action = toast.onAction;
+                setToast(null);
+                action?.();
+              }}
+              className="shrink-0 rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2"
+            >
+              {toast.actionLabel}
+            </button>
+          )}
+          <button type="button" onClick={() => setToast(null)} aria-label="Close notification" className="rounded p-1 opacity-60 hover:bg-black/5 hover:opacity-100"><X size={16} /></button>
+        </div>
+      )}
 
       {isMapActorModalOpen && (
           <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[9000]">

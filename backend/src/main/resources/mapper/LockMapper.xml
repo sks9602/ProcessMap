@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.processmap.workspace.mapper.LockMapper">
+  <!-- 프로젝트 경로로 Process Map 잠금과 소유자 조회 -->
+  <select id="selectLock" resultType="com.processmap.workspace.domain.LockRecord">
+    SELECT /* com.processmap.workspace.mapper.LockMapper.selectLock */ PML.PROCESS_MAP_ID, PM.PROJECT_ID, PML.HOLDER_USER_ID,
+           PML.HOLDER_PROJECT_MEMBER_ID, PML.HOLDER_AUTH_SESSION_ID, PU.USER_NAME AS HOLDER_NAME, PU.EMAIL AS HOLDER_EMAIL,
+           PML.LEASE_TOKEN_HASH, PML.CLIENT_INSTANCE_ID, PML.ACQUIRED_AT, PML.LEASE_EXPIRES_AT, PML.LOCK_VERSION_NO
+      FROM PRCM_PROCESS_MAP_LOCK PML
+      JOIN PRCM_PROCESS_MAP PM ON PM.PROCESS_MAP_ID=PML.PROCESS_MAP_ID
+      JOIN PRCM_USER PU ON PU.USER_ID=PML.HOLDER_USER_ID
+     WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PML.PROCESS_MAP_ID=#{processMapId}
+  </select>
+  <!-- 프로젝트 경로 Process Map 잠금 행 동시 수정 직렬화 조회 -->
+  <select id="selectLockForUpdate" resultType="com.processmap.workspace.domain.LockRecord">
+    SELECT /* com.processmap.workspace.mapper.LockMapper.selectLockForUpdate */ PML.PROCESS_MAP_ID, PM.PROJECT_ID,
+           PML.HOLDER_USER_ID, PML.HOLDER_PROJECT_MEMBER_ID, PML.HOLDER_AUTH_SESSION_ID,
+           PU.USER_NAME AS HOLDER_NAME, PU.EMAIL AS HOLDER_EMAIL, PML.LEASE_TOKEN_HASH,
+           PML.CLIENT_INSTANCE_ID, PML.ACQUIRED_AT, PML.LEASE_EXPIRES_AT, PML.LOCK_VERSION_NO
+      FROM PRCM_PROCESS_MAP_LOCK PML
+      JOIN PRCM_PROCESS_MAP PM ON PM.PROCESS_MAP_ID=PML.PROCESS_MAP_ID
+      JOIN PRCM_USER PU ON PU.USER_ID=PML.HOLDER_USER_ID
+     WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PML.PROCESS_MAP_ID=#{processMapId}
+       FOR UPDATE
+  </select>
+  <!-- 프로젝트에 속한 Process Map 존재 여부 조회 -->
+  <select id="countProcessMap" resultType="int">
+    SELECT /* com.processmap.workspace.mapper.LockMapper.countProcessMap */ COUNT(PM.PROCESS_MAP_ID)
+      FROM PRCM_PROCESS_MAP PM WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_ID=#{processMapId}
+  </select>
+  <!-- 프로젝트 경로와 frontend key로 내부 Process Map 식별자 조회 -->
+  <select id="selectProcessMapIdByKey" resultType="long">
+    SELECT /* com.processmap.workspace.mapper.LockMapper.selectProcessMapIdByKey */ PM.PROCESS_MAP_ID
+      FROM PRCM_PROCESS_MAP PM WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PM.PROCESS_MAP_KEY=#{mapKey}
+  </select>
+  <!-- 저장 요청의 활성 잠금 소유권 조회 -->
+  <select id="countOwnedLock" resultType="int">
+    SELECT /* com.processmap.workspace.mapper.LockMapper.countOwnedLock */ COUNT(PML.PROCESS_MAP_ID)
+      FROM PRCM_PROCESS_MAP_LOCK PML JOIN PRCM_PROCESS_MAP PM ON PM.PROCESS_MAP_ID=PML.PROCESS_MAP_ID
+     WHERE 1 = 1 AND PM.PROJECT_ID=#{projectId} AND PML.PROCESS_MAP_ID=#{processMapId}
+       AND PML.HOLDER_USER_ID=#{holderUserId} AND PML.HOLDER_AUTH_SESSION_ID=#{holderAuthSessionId}
+       AND PML.LEASE_TOKEN_HASH=#{tokenHash} AND PML.CLIENT_INSTANCE_ID=#{clientInstanceId} AND PML.LEASE_EXPIRES_AT&gt;#{now}
+  </select>
+  <!-- 만료된 Process Map 잠금 삭제 -->
+  <delete id="deleteExpiredLock">
+    DELETE PML FROM PRCM_PROCESS_MAP_LOCK PML
+     WHERE 1 = 1 AND PML.PROCESS_MAP_ID=#{processMapId} AND PML.LEASE_EXPIRES_AT&lt;=#{now}
+  </delete>
+  <!-- 활성 잠금이 없을 때 Process Map 잠금 등록 -->
+  <insert id="insertLock">
+    INSERT /* com.processmap.workspace.mapper.LockMapper.insertLock */ IGNORE INTO PRCM_PROCESS_MAP_LOCK
+      (PROCESS_MAP_ID, HOLDER_USER_ID, HOLDER_PROJECT_MEMBER_ID, HOLDER_AUTH_SESSION_ID, LEASE_TOKEN_HASH,
+       CLIENT_INSTANCE_ID, ACQUIRED_AT, HEARTBEAT_AT, LEASE_EXPIRES_AT, LOCK_VERSION_NO)
+    VALUES (#{processMapId}, #{holderUserId}, #{holderProjectMemberId}, #{holderAuthSessionId}, #{tokenHash},
+       #{clientInstanceId}, #{now}, #{now}, #{expiresAt}, 0)
+  </insert>
+  <!-- 동일 사용자 인증 세션의 활성 Process Map 잠금 소유 증명 재발급 -->
+  <update id="recoverOwnedLock">
+    UPDATE /* com.processmap.workspace.mapper.LockMapper.recoverOwnedLock */ PRCM_PROCESS_MAP_LOCK PML
+       SET PML.LEASE_TOKEN_HASH=#{tokenHash}, PML.CLIENT_INSTANCE_ID=#{clientInstanceId},
+           PML.HEARTBEAT_AT=#{now}, PML.LEASE_EXPIRES_AT=#{expiresAt}, PML.LOCK_VERSION_NO=PML.LOCK_VERSION_NO+1
+     WHERE 1 = 1 AND PML.PROCESS_MAP_ID=#{processMapId} AND PML.HOLDER_USER_ID=#{holderUserId}
+       AND PML.HOLDER_AUTH_SESSION_ID=#{holderAuthSessionId} AND PML.CLIENT_INSTANCE_ID=#{clientInstanceId}
+       AND PML.LEASE_EXPIRES_AT&gt;#{now}
+  </update>
+  <!-- 소유권과 토큰이 일치하는 Process Map 잠금 갱신 -->
+  <update id="renewLock">
+    UPDATE /* com.processmap.workspace.mapper.LockMapper.renewLock */ PRCM_PROCESS_MAP_LOCK PML
+       SET PML.HEARTBEAT_AT=#{now}, PML.LEASE_EXPIRES_AT=#{expiresAt}, PML.LOCK_VERSION_NO=PML.LOCK_VERSION_NO+1
+     WHERE 1 = 1 AND PML.PROCESS_MAP_ID=#{processMapId} AND PML.HOLDER_USER_ID=#{holderUserId}
+       AND PML.HOLDER_AUTH_SESSION_ID=#{holderAuthSessionId} AND PML.LEASE_TOKEN_HASH=#{tokenHash}
+       AND PML.CLIENT_INSTANCE_ID=#{clientInstanceId} AND PML.LEASE_EXPIRES_AT&gt;#{now}
+  </update>
+  <!-- 소유권과 토큰이 일치하는 Process Map 잠금 해제 -->
+  <delete id="deleteOwnedLock">
+    DELETE PML FROM PRCM_PROCESS_MAP_LOCK PML
+     WHERE 1 = 1 AND PML.PROCESS_MAP_ID=#{processMapId} AND PML.HOLDER_USER_ID=#{holderUserId}
+       AND PML.HOLDER_AUTH_SESSION_ID=#{holderAuthSessionId} AND PML.LEASE_TOKEN_HASH=#{tokenHash}
+       AND PML.CLIENT_INSTANCE_ID=#{clientInstanceId} AND PML.LEASE_EXPIRES_AT&gt;#{now}
+  </delete>
+  <!-- OWNER 권한으로 Process Map 잠금 강제 해제 -->
+  <delete id="deleteLockConditionally">
+    DELETE PML FROM PRCM_PROCESS_MAP_LOCK PML
+     WHERE 1 = 1 AND PML.PROCESS_MAP_ID=#{processMapId} AND PML.HOLDER_USER_ID=#{holderUserId}
+       AND PML.HOLDER_AUTH_SESSION_ID=#{holderAuthSessionId} AND PML.LEASE_TOKEN_HASH=#{tokenHash}
+       AND PML.LOCK_VERSION_NO=#{lockVersionNo}
+  </delete>
+  <!-- Process Map 잠금 변경 감사 이력 등록 -->
+  <insert id="insertLockAudit">
+    INSERT /* com.processmap.workspace.mapper.LockMapper.insertLockAudit */ INTO PRCM_PROCESS_MAP_LOCK_AUDIT
+      (PROCESS_MAP_ID, HOLDER_USER_ID, HOLDER_PROJECT_MEMBER_ID, LOCK_EVENT_CODE, CLIENT_INSTANCE_ID, LEASE_EXPIRES_AT)
+    VALUES (#{processMapId}, #{holderUserId}, #{holderProjectMemberId}, #{eventCode}, #{clientInstanceId}, #{leaseExpiresAt})
+  </insert>
+</mapper>

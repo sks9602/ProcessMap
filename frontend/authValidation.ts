@@ -1,4 +1,5 @@
 export const PASSWORD_MIN_LENGTH = 8;
+export const LOGIN_ID_MAX_LENGTH = 30;
 
 export interface PasswordRequirement {
   label: string;
@@ -9,6 +10,9 @@ export interface PasswordRequirement {
 export function validateEmail(email: string): string | null {
   const normalizedEmail = email.trim();
   if (!normalizedEmail) return '이메일 주소를 입력해 주세요.';
+  if (normalizedEmail.length > LOGIN_ID_MAX_LENGTH) {
+    return `이메일 ID는 ${LOGIN_ID_MAX_LENGTH}자 이하로 입력해 주세요.`;
+  }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
     return '올바른 이메일 주소 형식으로 입력해 주세요.';
   }

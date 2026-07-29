@@ -19,6 +19,7 @@ import {
   AlignCenterHorizontal,
   Type,
   Image,
+  FileCode2,
   CreditCard,
   Save,
   FolderPlus,
@@ -27,6 +28,7 @@ import {
   LogOut,
   LogIn,
   UserPlus,
+  UserCog,
   Edit2,
   List
 } from 'lucide-react';
@@ -57,10 +59,12 @@ interface ToolbarProps {
   onExport: () => void;
   onImport: (file: File) => void;
   onDownloadImage: () => void;
+  onDownloadSvg: () => void;
   onSaveData: () => void;
   onNewProject: () => void;
   onEditProject: () => void;
   onLoadProject: () => void;
+  onManageParticipants: () => void;
   onLoginClick: () => void;
   onSignupClick: () => void;
   onLogout: () => void;
@@ -69,6 +73,7 @@ interface ToolbarProps {
   // New: Object List Prop
   isObjectListMode?: boolean;
   onToggleObjectList?: () => void;
+  editingDisabled?: boolean;
 }
 
 /** Separates compact toolbar groups without consuming excess horizontal space. */
@@ -77,13 +82,13 @@ const Divider = () => (
 );
 
 /** Groups related toolbar actions with a shared caption. */
-const ButtonGroup = ({ children, label }: { children?: React.ReactNode, label: string }) => (
-  <div className="flex flex-col h-full px-1 py-0.5 justify-between items-center">
+const ButtonGroup = ({ children, label, disabled = false }: { children?: React.ReactNode, label: string, disabled?: boolean }) => (
+  <fieldset disabled={disabled} aria-disabled={disabled} className={`flex flex-col h-full px-1 py-0.5 justify-between items-center ${disabled ? 'opacity-40' : ''}`}>
     <div className="flex-1 flex items-center justify-center space-x-0.5">
       {children}
     </div>
     <span className="h-2 text-[8px] text-center text-gray-500 font-semibold uppercase tracking-wider leading-none">{label}</span>
-  </div>
+  </fieldset>
 );
 
 /** Renders one compact icon action with tooltip and active-state feedback. */
@@ -92,18 +97,23 @@ const ToolBtn = ({
   icon: Icon, 
   active = false, 
   title,
-  label
+  label,
+  compact = false,
+  disabled = false,
 }: { 
   onClick: () => void; 
   icon: React.ElementType; 
   active?: boolean; 
   title: string;
   label?: string; 
+  compact?: boolean;
+  disabled?: boolean;
 }) => (
   <button
     onClick={onClick}
+    disabled={disabled}
     title={title}
-    className={`p-0.5 rounded flex flex-col items-center justify-center hover:bg-gray-100 hover:shadow-sm transition-all h-[18px] w-6 ${
+    className={`p-0.5 rounded flex flex-col items-center justify-center hover:bg-gray-100 hover:shadow-sm disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:shadow-none transition-all ${compact ? 'h-4' : 'h-[18px]'} w-6 ${
       active ? 'bg-blue-100 text-blue-700 shadow-inner' : 'text-gray-600 hover:text-gray-900'
     }`}
   >
@@ -241,16 +251,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onExport,
   onImport,
   onDownloadImage,
+  onDownloadSvg,
   onSaveData,
   onNewProject,
   onEditProject,
   onLoadProject,
+  onManageParticipants,
   onLoginClick,
   onSignupClick,
   onLogout,
   onEditUser,
   isObjectListMode,
-  onToggleObjectList
+  onToggleObjectList,
+  editingDisabled = false
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -287,19 +300,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <ToolBtn onClick={onNewProject} icon={FolderPlus} title="New Project" />
           <ToolBtn onClick={onEditProject} icon={FilePenLine} title="Edit Project Info" />
           <ToolBtn onClick={onLoadProject} icon={FolderOpen} title="Load Project" />
+          <ToolBtn onClick={onManageParticipants} icon={UserCog} title="Manage Participants" />
       </ButtonGroup>
 
       <Divider />
 
       <ButtonGroup label="Process">
         <ToolBtn onClick={onAddProcessMap} icon={FilePlus} title="New Map" />
-        <ToolBtn onClick={onManageActors} icon={Users} title="Manage Actors" />
-        <ToolBtn onClick={onManagePhases} icon={PhaseIcon} title="Manage Phases" />
+        <ToolBtn disabled={editingDisabled} onClick={onManageActors} icon={Users} title="Manage Actors" />
+        <ToolBtn disabled={editingDisabled} onClick={onManagePhases} icon={PhaseIcon} title="Manage Phases" />
       </ButtonGroup>
       
       <Divider />
       
-      <ButtonGroup label="Object">
+      <ButtonGroup label="Object" disabled={editingDisabled}>
         <div className="grid grid-cols-5 gap-0.5">
             <ToolBtn onClick={() => onSetTool('CREATE_UNIT_PROCESS')} icon={UnitProcessIcon} active={currentTool === 'CREATE_UNIT_PROCESS'} title="Unit Process (ID)" />
             <ToolBtn onClick={() => onSetTool('CREATE_UNIT_PROCESS_NO_ID')} icon={Square} active={currentTool === 'CREATE_UNIT_PROCESS_NO_ID'} title="Unit Process (No ID)" />
@@ -317,34 +331,34 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
       <Divider />
 
-      <ButtonGroup label="Line">
+      <ButtonGroup label="Line" disabled={editingDisabled}>
         <ToolBtn onClick={() => onSetTool('CONNECT_STRAIGHT')} icon={StraightIcon} active={currentTool === 'CONNECT_STRAIGHT'} title="Straight Line" />
         <ToolBtn onClick={() => onSetTool('CONNECT_ELBOW')} icon={ElbowIcon} active={currentTool === 'CONNECT_ELBOW'} title="Elbow Connector" />
       </ButtonGroup>
 
       <Divider />
 
-      <ButtonGroup label="Style">
+      <ButtonGroup label="Style" disabled={editingDisabled}>
         <div className="flex flex-col justify-center space-y-0.5">
             <div className="flex space-x-0.5">
-                <ToolBtn onClick={() => onLineStyleChange(LineStyle.SOLID)} icon={SolidLineIcon} title="Solid Line" active={activeLineStyle === LineStyle.SOLID} />
-                <ToolBtn onClick={() => onLineStyleChange(LineStyle.DASHED)} icon={DashedLineIcon} title="Dashed Line" active={activeLineStyle === LineStyle.DASHED} />
-                <ToolBtn onClick={() => onLineStyleChange(LineStyle.DOTTED)} icon={DottedLineIcon} title="Dotted Line" active={activeLineStyle === LineStyle.DOTTED} />
+                <ToolBtn compact onClick={() => onLineStyleChange(LineStyle.SOLID)} icon={SolidLineIcon} title="Solid Line" active={activeLineStyle === LineStyle.SOLID} />
+                <ToolBtn compact onClick={() => onLineStyleChange(LineStyle.DASHED)} icon={DashedLineIcon} title="Dashed Line" active={activeLineStyle === LineStyle.DASHED} />
+                <ToolBtn compact onClick={() => onLineStyleChange(LineStyle.DOTTED)} icon={DottedLineIcon} title="Dotted Line" active={activeLineStyle === LineStyle.DOTTED} />
                 <select
                     aria-label="Line width"
                     title="Border/Line Width"
                     value={activeLineWidth}
                     onChange={(event) => onLineWidthChange(Number(event.target.value))}
-                    className="h-[18px] w-[46px] self-center rounded border border-gray-300 bg-white px-1 text-[8px] font-semibold text-gray-600 outline-none hover:border-gray-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                    className="h-4 w-[46px] self-center rounded border border-gray-300 bg-white px-1 text-[8px] font-semibold text-gray-600 outline-none hover:border-gray-400 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
                 >
                     {[1, 2, 3, 4, 5].map(width => <option key={width} value={width}>{width}px</option>)}
                 </select>
             </div>
             <div className="flex space-x-0.5 border-t pt-0.5">
-                <ToolBtn onClick={() => onArrowShapeChange(ArrowShape.ARROW)} icon={ArrowEndIcon} title="Arrow" active={activeArrowShape === ArrowShape.ARROW} />
-                <ToolBtn onClick={() => onArrowShapeChange(ArrowShape.TRIANGLE_FILLED)} icon={TriangleFilledIcon} title="Filled Triangle" active={activeArrowShape === ArrowShape.TRIANGLE_FILLED} />
-                <ToolBtn onClick={() => onArrowShapeChange(ArrowShape.TRIANGLE_EMPTY)} icon={TriangleEmptyIcon} title="Empty Triangle" active={activeArrowShape === ArrowShape.TRIANGLE_EMPTY} />
-                <ToolBtn onClick={() => onArrowShapeChange(ArrowShape.CIRCLE)} icon={CircleIcon} title="Circle" active={activeArrowShape === ArrowShape.CIRCLE} />
+                <ToolBtn compact onClick={() => onArrowShapeChange(ArrowShape.ARROW)} icon={ArrowEndIcon} title="Arrow" active={activeArrowShape === ArrowShape.ARROW} />
+                <ToolBtn compact onClick={() => onArrowShapeChange(ArrowShape.TRIANGLE_FILLED)} icon={TriangleFilledIcon} title="Filled Triangle" active={activeArrowShape === ArrowShape.TRIANGLE_FILLED} />
+                <ToolBtn compact onClick={() => onArrowShapeChange(ArrowShape.TRIANGLE_EMPTY)} icon={TriangleEmptyIcon} title="Empty Triangle" active={activeArrowShape === ArrowShape.TRIANGLE_EMPTY} />
+                <ToolBtn compact onClick={() => onArrowShapeChange(ArrowShape.CIRCLE)} icon={CircleIcon} title="Circle" active={activeArrowShape === ArrowShape.CIRCLE} />
             </div>
         </div>
         <div className="flex flex-col ml-1 border-l pl-1 h-full justify-center space-y-0">
@@ -365,7 +379,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       
       <Divider />
       
-      <ButtonGroup label="Align">
+      <ButtonGroup label="Align" disabled={editingDisabled}>
         <div className="grid grid-cols-3 gap-0.5">
             <ToolBtn onClick={() => onAlign('left')} icon={AlignStartVertical} title="Align Left" />
             <ToolBtn onClick={() => onAlign('h-center')} icon={AlignCenterVertical} title="Align Center (H)" />
@@ -397,8 +411,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             />
             <ToolBtn onClick={onExport} icon={Download} title="Export JSON" />
             <ToolBtn onClick={onDownloadImage} icon={Image} title="Download Image" />
-            <ToolBtn onClick={onSaveData} icon={Save} title="Save to Server" />
+            <ToolBtn onClick={onDownloadSvg} icon={FileCode2} title="Download SVG" />
         </div>
+      </ButtonGroup>
+
+      <Divider />
+
+      <ButtonGroup label="Save">
+          <ToolBtn onClick={onSaveData} icon={Save} title="Save to Server (Ctrl+S)" />
       </ButtonGroup>
       
       <div className="flex-1"></div>

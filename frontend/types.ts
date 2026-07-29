@@ -44,13 +44,55 @@ export interface Size {
 }
 
 export interface User {
+  id?: string;
   email: string;
   name: string;
   token?: string;
   password?: string;
 }
 
-export type OAuthProvider = 'google' | 'naver' | 'kakao';
+export type ProjectRole = 'OWNER' | 'ADMIN' | 'VIEWER';
+
+export interface ProjectMember {
+  projectId: string;
+  user: User;
+  role: ProjectRole;
+  joinedAt: string;
+}
+
+export type MembershipApplicationStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface ProjectMembershipApplication {
+  id: string;
+  projectId: string;
+  applicant: User;
+  requestedRole: Exclude<ProjectRole, 'OWNER'>;
+  status: MembershipApplicationStatus;
+  requestedAt: string;
+}
+
+export interface ProjectShareCode {
+  id: string;
+  code: string;
+  joinUrl?: string;
+  role: Exclude<ProjectRole, 'OWNER'>;
+  expiresAt?: string;
+  maxUseCount?: number;
+  useCount?: number;
+  revoked?: boolean;
+}
+
+export interface ProcessMapLock {
+  projectId: string;
+  mapId: string;
+  lockToken: string;
+  clientInstanceId: string;
+  holder: User;
+  acquiredAt: string;
+  expiresAt: string;
+  version?: number;
+  renewAfterSeconds?: number;
+}
 
 export interface ProjectInfo {
   id?: string;
@@ -58,12 +100,20 @@ export interface ProjectInfo {
   startDate: string;
   endDate: string;
   customer: string;
+  shareCode?: string;
+  myRole?: ProjectRole;
+  version?: number;
+  participantCount?: number;
+  ownerName?: string;
+  ownerEmail?: string;
 }
 
 export interface Role {
   ID: string;
   NAME: string;
   HEIGHT: number;
+  /** Distinguishes explicit user sizing from automatic paper distribution. */
+  SIZE_ADJUSTED?: boolean;
   ORDER: number;
   COLOR?: string;
   TEXT_COLOR?: string;
@@ -74,6 +124,8 @@ export interface Phase {
   ID: string;
   NAME: string;
   WIDTH: number;
+  /** Distinguishes explicit user sizing from automatic paper distribution. */
+  SIZE_ADJUSTED?: boolean;
   HEIGHT?: number;
   ORDER: number;
   DESCRIPTION?: string;
@@ -97,9 +149,15 @@ export interface NodeData {
   BACKGROUND_COLOR?: string;
   FILL_OPACITY?: number;
   TEXT_COLOR?: string;
+  PROCESS_ID_FILL_COLOR?: string;
+  PROCESS_ID_TEXT_COLOR?: string;
+  NAME_FILL_COLOR?: string;
+  NAME_TEXT_COLOR?: string;
   BORDER_STYLE?: LineStyle;
   BORDER_WIDTH?: number;
   HELP_VISIBLE?: boolean;
+  HELP_EXPANDED_WIDTH?: number;
+  HELP_EXPANDED_HEIGHT?: number;
   
   NODE_SHAPE?: 'RECT' | 'ROUNDED' | 'NONE';
 
@@ -111,6 +169,8 @@ export interface NodeData {
   HEADER_COLOR?: string;
   HEADER_BORDER_COLOR?: string;
   HEADER_TEXT_COLOR?: string;
+  CREATED_AT?: string;
+  UPDATED_AT?: string;
 }
 
 export interface LinkData {
@@ -132,6 +192,23 @@ export interface LinkData {
   PATH?: string;
 }
 
+export interface MapNameStyle {
+  X: number;
+  Y: number;
+  WIDTH: number;
+  HEIGHT: number;
+  FONT_FAMILY: string;
+  FONT_SIZE: number;
+  FONT_WEIGHT: 'normal' | 'bold';
+  FONT_STYLE: 'normal' | 'italic';
+  TEXT_COLOR: string;
+  BACKGROUND_COLOR: string;
+  BORDER_COLOR: string;
+  BORDER_WIDTH: number;
+  BORDER_STYLE: LineStyle;
+  BORDER_RADIUS: number;
+}
+
 export interface DiagramData {
   ID: string;
   NAME: string;
@@ -144,6 +221,20 @@ export interface DiagramData {
   HIDE_PROCESS_IDS?: boolean;
   SHOW_PHASE_SEPARATORS?: boolean;
   PAPER_SIZE?: PaperSize;
+  MAP_NAME_STYLE?: MapNameStyle;
+  CREATED_AT?: string;
+  UPDATED_AT?: string;
+}
+
+export interface ObjectLibraryUsage {
+  diagramId: string;
+  diagramName: string;
+}
+
+export interface ObjectLibraryItem {
+  key: string;
+  node: NodeData;
+  usages: ObjectLibraryUsage[];
 }
 
 export interface ContextMenuState {

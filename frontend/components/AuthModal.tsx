@@ -2,7 +2,6 @@
 import React, { useState, useEffect } from 'react';
 import { Check, Eye, EyeOff, Lock, Mail, User, X } from 'lucide-react';
 import { getPasswordRequirements, validateEmail, validatePassword } from '../authValidation';
-import { OAuthProvider } from '../types';
 
 interface AuthModalProps {
   initialMode: 'LOGIN' | 'SIGNUP';
@@ -10,23 +9,11 @@ interface AuthModalProps {
   onClose: () => void;
   onLogin: (email: string, password: string) => Promise<void>;
   onSignup: (email: string, password: string, name: string) => Promise<void>;
-  onOAuthLogin: (provider: OAuthProvider) => Promise<void>;
   canClose?: boolean;
 }
 
-const OAUTH_PROVIDERS: Array<{
-  id: OAuthProvider;
-  label: string;
-  mark: string;
-  className: string;
-}> = [
-  { id: 'google', label: 'Google', mark: 'G', className: 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50' },
-  { id: 'naver', label: 'Naver', mark: 'N', className: 'border-[#03C75A] bg-[#03C75A] text-white hover:bg-[#02b351]' },
-  { id: 'kakao', label: 'Kakao', mark: 'K', className: 'border-[#FEE500] bg-[#FEE500] text-[#191919] hover:bg-[#f4dc00]' },
-];
-
 /** Renders the full-screen authentication gateway for the Process Map workspace. */
-export const AuthModal: React.FC<AuthModalProps> = ({ initialMode, isOpen, onClose, onLogin, onSignup, onOAuthLogin, canClose = false }) => {
+export const AuthModal: React.FC<AuthModalProps> = ({ initialMode, isOpen, onClose, onLogin, onSignup, canClose = false }) => {
   const [mode, setMode] = useState<'LOGIN' | 'SIGNUP'>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -34,7 +21,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode, isOpen, onClo
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [loadingProvider, setLoadingProvider] = useState<OAuthProvider | null>(null);
   const [showPassword, setShowPassword] = useState(false);
 
   useEffect(() => {
@@ -45,7 +31,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode, isOpen, onClo
     setConfirmPassword('');
     setName('');
     setShowPassword(false);
-    setLoadingProvider(null);
   }, [initialMode, isOpen]);
 
   if (!isOpen) return null;
@@ -91,31 +76,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode, isOpen, onClo
     setConfirmPassword('');
   };
 
-  /** Completes a provider-specific mock OAuth flow and closes the gateway on success. */
-  const handleOAuthLogin = async (provider: OAuthProvider) => {
-    setError(null);
-    setLoading(true);
-    setLoadingProvider(provider);
-
-    try {
-      await onOAuthLogin(provider);
-      onClose();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'OAuth 로그인에 실패했습니다. 다시 시도해 주세요.');
-    } finally {
-      setLoading(false);
-      setLoadingProvider(null);
-    }
-  };
-
   const passwordRequirements = getPasswordRequirements(password);
 
   return (
     <div
-      className="fixed inset-0 z-[10000] flex items-center justify-center overflow-y-auto bg-slate-950 bg-cover bg-center px-4 py-8"
-      style={{ backgroundImage: "url('/process-map-auth-background.png')" }}
+      className="fixed inset-0 z-[10000] flex items-center justify-center overflow-y-auto bg-slate-950 px-4 py-8"
     >
-      <div className="absolute inset-0 bg-slate-950/75 backdrop-blur-[3px]" />
+      <div
+        data-testid="auth-background-image"
+        aria-hidden="true"
+        className="absolute inset-0 bg-cover bg-center brightness-125 saturate-125 contrast-105"
+        style={{ backgroundImage: "url('/process-map-auth-background.png')" }}
+      />
+      <div
+        data-testid="auth-background-overlay"
+        aria-hidden="true"
+        className="absolute inset-0 bg-slate-950/50 backdrop-blur-[1px]"
+      />
       <div
         role="dialog"
         aria-modal="true"
@@ -173,6 +150,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode, isOpen, onClo
                     id="auth-email"
                     type="email"
                     required
+                    maxLength={30}
                     autoComplete="email"
                     autoFocus
                     className="block w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-3 text-sm outline-none transition-all focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
@@ -250,28 +228,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode, isOpen, onClo
               {loading ? 'Processing...' : (mode === 'LOGIN' ? 'Sign In' : 'Create Account')}
             </button>
           </form>
-
-          <div className="my-5 flex items-center gap-3" aria-hidden="true">
-            <span className="h-px flex-1 bg-slate-200" />
-            <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-slate-400">or continue with</span>
-            <span className="h-px flex-1 bg-slate-200" />
-          </div>
-
-          <div className="grid grid-cols-3 gap-2" aria-label="OAuth login providers">
-            {OAUTH_PROVIDERS.map(provider => (
-              <button
-                key={provider.id}
-                type="button"
-                disabled={loading}
-                onClick={() => handleOAuthLogin(provider.id)}
-                aria-label={`Continue with ${provider.label}`}
-                className={`flex min-h-11 items-center justify-center gap-2 rounded-lg border px-2 py-2 text-xs font-bold shadow-sm transition-all hover:-translate-y-0.5 hover:shadow disabled:cursor-not-allowed disabled:opacity-60 ${provider.className}`}
-              >
-                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-black/5 text-xs font-black" aria-hidden="true">{provider.mark}</span>
-                <span>{loadingProvider === provider.id ? 'Connecting…' : provider.label}</span>
-              </button>
-            ))}
-          </div>
 
           <div className="mt-6 border-t border-slate-100 pt-5 text-center">
             <p className="text-sm text-slate-600">

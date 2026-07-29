@@ -1,0 +1,7 @@
+spring:
+  datasource:
+    driver-class-name: com.p6spy.engine.spy.P6SpyDriver
+    url: ${P6SPY_DB_URL}
+processmap:
+  auth:
+    refresh-cookie-secure: false

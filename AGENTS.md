@@ -131,6 +131,24 @@ ProcessMap/
 
 ## MariaDB 및 MyBatis SQL 규칙
 
+- **비 `PRCM_` 테이블 변경 제한**: 테이블명이 `PRCM_`으로 시작하지 않는 기존 테이블은 신규 컬럼 `ADD`만 허용한다.
+- `PRCM_`으로 시작하지 않는 테이블에는 컬럼 `DROP`, `RENAME`, `MODIFY`를 실행하거나 이를 포함한 마이그레이션을 작성하지 않는다.
+- 비 `PRCM_` 테이블에 컬럼을 추가할 때도 아래 ALTER 전 백업 원칙을 동일하게 적용한다.
+- **테이블 ALTER 전 백업 필수**: 모든 `ALTER TABLE` 실행 전 반드시 원본 테이블의 구조와 전체 데이터를 백업한다.
+- 백업 테이블명은 `원본테이블명_YYYYMMDDHHMMSS` 형식을 사용한다. 타임스탬프는 백업 실행 시각의 연·월·일·시·분·초 14자리로 생성한다. 예: `PRCM_PROCESS_MAP_20260728153045`.
+- 백업은 아래 순서처럼 원본 구조를 복제한 후 전체 데이터를 복사해야 한다.
+
+```sql
+CREATE TABLE PRCM_PROCESS_MAP_20260728153045 LIKE PRCM_PROCESS_MAP;
+INSERT INTO PRCM_PROCESS_MAP_20260728153045
+SELECT *
+  FROM PRCM_PROCESS_MAP;
+```
+
+- 백업 생성 또는 데이터 복사가 실패하면 `ALTER TABLE`을 실행하지 않는다.
+- 백업 완료 후 원본 테이블과 백업 테이블의 행 수가 동일한지 반드시 검증하고, 일치할 때만 `ALTER TABLE`을 실행한다.
+- 하나의 변경 작업에서 여러 테이블을 ALTER하는 경우 각 테이블마다 별도의 백업 테이블을 생성하고 데이터까지 백업한다.
+
 - DBMS는 MariaDB를 사용한다.
 - 테이블, 컬럼, 기본키, 외래키, 제약조건 및 인덱스 이름은 대문자 `SNAKE_CASE`로 작성한다.
 - 모든 테이블과 컬럼 생성문에 의미 있는 `COMMENT`를 반드시 추가한다.
