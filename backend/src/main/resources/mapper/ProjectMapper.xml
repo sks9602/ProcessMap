@@ -1,0 +1,446 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.processmap.project.mapper.ProjectMapper">
+  <select id="selectUsrUidByUserId" resultType="string">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectUsrUidByUserId */ PU.USR_UID
+      FROM PRCM_USER PU
+     WHERE 1 = 1
+       AND PU.USER_ID = #{userId}
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </select>
+  <select id="selectDefaultProjectRole" resultType="string">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectDefaultProjectRole */
+           CASE
+             WHEN PP.FRST_INS_USR_UID = #{usrUid}
+              AND NOT EXISTS (
+                    SELECT 1
+                      FROM USR_PROJECT UPO
+                     WHERE UPO.PROJECT_ID = PP.PROJECT_ID
+                       AND UPO.PRCM_MEMBER_ROLE_CODE = 'OWNER'
+                       AND UPO.PRCM_MEMBER_STATUS_CODE = 'ACTIVE'
+                  )
+             THEN 'OWNER'
+             ELSE 'ADMIN'
+           END
+      FROM PROJECT PP
+     WHERE 1 = 1
+       AND PP.PROJECT_ID = #{projectId}
+       AND PP.VERSN = 1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE = 'ACTIVE'
+  </select>
+  <!-- 공유코드 버전 등 프로젝트 범위 쓰기 직렬화를 위한 행 잠금 -->
+  <select id="selectProjectIdForUpdate" resultType="string">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectProjectIdForUpdate */ PP.PROJECT_ID
+      FROM PROJECT PP
+     WHERE 1 = 1 AND PP.PROJECT_ID=#{projectId} AND PP.VERSN=1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE='ACTIVE'
+       FOR UPDATE
+  </select>
+  <!-- 활성 프로젝트 이름 조회 -->
+  <select id="selectProjectName" resultType="string">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectProjectName */ PP.PROJECT_NM
+      FROM PROJECT PP
+     WHERE 1 = 1 AND PP.PROJECT_ID=#{projectId} AND PP.VERSN=1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE='ACTIVE'
+  </select>
+  <sql id="projectColumns">
+    PP.PROJECT_ID,
+    PP.PROJECT_NM AS PROJECT_NAME,
+    PP.START_DT AS START_DATE,
+    PP.END_DT AS END_DATE,
+    PP.PRCM_CUSTOMER_NAME AS CUSTOMER_NAME,
+    PP.PRCM_PROJECT_REVISION_NO,
+    PP.PRCM_PROJECT_METADATA_VERSION_NO,
+    UPM.PRCM_MEMBER_ROLE_CODE AS MEMBER_ROLE_CODE,
+    CASE WHEN UPM.PRCM_MEMBER_ROLE_CODE = 'OWNER' THEN PP.PROJECT_SHARE_ID ELSE NULL END AS PROJECT_SHARE_CODE,
+    (SELECT COUNT(UPC.PRCM_PROJECT_MEMBER_ID)
+       FROM USR_PROJECT UPC
+      WHERE 1 = 1
+        AND UPC.PROJECT_ID = PP.PROJECT_ID
+        AND UPC.PRCM_MEMBER_STATUS_CODE = 'ACTIVE') AS PARTICIPANT_COUNT,
+    POU.USER_NAME AS OWNER_NAME,
+    POU.EMAIL AS OWNER_EMAIL
+  </sql>
+  <!-- 사용자가 참여 중인 프로젝트 목록 조회 -->
+  <select id="selectProjectsByUser" resultType="com.processmap.project.domain.ProjectRecords$ProjectRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectProjectsByUser */ <include refid="projectColumns"/>
+      FROM PROJECT PP
+      JOIN PRCM_USER PCU ON PCU.USER_ID = #{userId}
+      JOIN USR_PROJECT UPM
+        ON UPM.PROJECT_ID = PP.PROJECT_ID
+       AND UPM.USR_UID = PCU.USR_UID
+      JOIN PRCM_USER POU
+        ON POU.USR_UID = PP.USR_UID
+        OR CAST(POU.USER_ID AS CHAR) = PP.USR_UID
+     WHERE 1 = 1
+       AND UPM.PRCM_MEMBER_STATUS_CODE = 'ACTIVE'
+       AND PP.VERSN = 1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE = 'ACTIVE'
+     ORDER BY PP.LAST_UPD_DT DESC, PP.PROJECT_ID DESC
+  </select>
+  <!-- 사용자 권한이 포함된 프로젝트 단건 조회 -->
+  <select id="selectProjectForUser" resultType="com.processmap.project.domain.ProjectRecords$ProjectRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectProjectForUser */ <include refid="projectColumns"/>
+      FROM PROJECT PP
+      JOIN PRCM_USER PCU ON PCU.USER_ID = #{userId}
+      JOIN USR_PROJECT UPM
+        ON UPM.PROJECT_ID = PP.PROJECT_ID
+       AND UPM.USR_UID = PCU.USR_UID
+      JOIN PRCM_USER POU
+        ON POU.USR_UID = PP.USR_UID
+        OR CAST(POU.USER_ID AS CHAR) = PP.USR_UID
+     WHERE 1 = 1
+       AND PP.PROJECT_ID = #{projectId}
+       AND UPM.PRCM_MEMBER_STATUS_CODE = 'ACTIVE'
+       AND PP.VERSN = 1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE = 'ACTIVE'
+  </select>
+  <!-- 고정 공유코드로 참여 신청 대상 프로젝트 잠금 조회 -->
+  <select id="selectProjectByShareCodeForUpdate" resultType="com.processmap.project.domain.ProjectRecords$ProjectRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectProjectByShareCodeForUpdate */
+           PP.PROJECT_ID,
+           PP.PROJECT_NM AS PROJECT_NAME,
+           PP.START_DT AS START_DATE,
+           PP.END_DT AS END_DATE,
+           PP.PRCM_CUSTOMER_NAME AS CUSTOMER_NAME,
+           COALESCE(PP.PRCM_PROJECT_REVISION_NO, 0) AS PRCM_PROJECT_REVISION_NO,
+           COALESCE(PP.PRCM_PROJECT_METADATA_VERSION_NO, 0) AS PRCM_PROJECT_METADATA_VERSION_NO,
+           'VIEWER' AS MEMBER_ROLE_CODE,
+           PP.PROJECT_SHARE_ID AS PROJECT_SHARE_CODE,
+           (SELECT COUNT(UPC.PRCM_PROJECT_MEMBER_ID)
+              FROM USR_PROJECT UPC
+             WHERE 1 = 1
+               AND UPC.PROJECT_ID = PP.PROJECT_ID
+               AND UPC.PRCM_MEMBER_STATUS_CODE = 'ACTIVE') AS PARTICIPANT_COUNT,
+           POU.USER_NAME AS OWNER_NAME,
+           POU.EMAIL AS OWNER_EMAIL
+      FROM PROJECT PP
+      LEFT JOIN PRCM_USER POU
+        ON POU.USR_UID = PP.USR_UID
+        OR CAST(POU.USER_ID AS CHAR) = PP.USR_UID
+     WHERE 1 = 1
+       AND PP.PROJECT_SHARE_ID = #{shareCode}
+       AND PP.VERSN = 1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE = 'ACTIVE'
+       FOR UPDATE
+  </select>
+  <!-- 프로젝트 등록 -->
+  <insert id="insertProject">
+    INSERT /* com.processmap.project.mapper.ProjectMapper.insertProject */ INTO PROJECT
+      (PROJECT_ID, USR_UID, VERSN, DBASE, COMPANY_ID, PROJECT_NM, START_DT, END_DT,
+       FRST_INS_DT, FRST_INS_USR_UID, LAST_UPD_DT, LAST_UPD_USR_UID,
+       PRCM_CUSTOMER_NAME, PRCM_PROJECT_STATUS_CODE, PROJECT_SHARE_ID,
+       PRCM_PROJECT_REVISION_NO, PRCM_PROJECT_METADATA_VERSION_NO)
+    VALUES (#{project.projectId}, #{project.ownerUsrUid}, 1.00000, 'PROCESSMAP', 'PROCESSMAP',
+      #{project.projectName}, #{project.startDate}, #{project.endDate},
+      UTC_TIMESTAMP(6), #{project.ownerUsrUid}, UTC_TIMESTAMP(6), #{project.ownerUsrUid},
+      #{project.customerName}, 'ACTIVE', #{project.projectShareCode}, 0, 0)
+  </insert>
+  <!-- 프로젝트 메타데이터 낙관적 수정 -->
+  <update id="updateProject">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.updateProject */ PROJECT PP
+       SET PP.PROJECT_NM=#{projectName}, PP.START_DT=#{startDate}, PP.END_DT=#{endDate}, PP.PRCM_CUSTOMER_NAME=#{customerName},
+           PP.PRCM_PROJECT_METADATA_VERSION_NO=PP.PRCM_PROJECT_METADATA_VERSION_NO+1,
+           PP.LAST_UPD_DT=UTC_TIMESTAMP(6), PP.LAST_UPD_USR_UID=CAST(#{userId} AS CHAR)
+     WHERE 1 = 1 AND PP.PROJECT_ID=#{projectId} AND PP.VERSN=1.00000
+       AND PP.PRCM_PROJECT_METADATA_VERSION_NO=#{version} AND PP.PRCM_PROJECT_STATUS_CODE='ACTIVE'
+  </update>
+  <!-- 프로젝트 논리 삭제 -->
+  <update id="archiveProject">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.archiveProject */ PROJECT PP
+       SET PP.PRCM_PROJECT_STATUS_CODE='DELETED', PP.PRCM_PROJECT_REVISION_NO=PP.PRCM_PROJECT_REVISION_NO+1,
+           PP.LAST_UPD_DT=UTC_TIMESTAMP(6), PP.LAST_UPD_USR_UID=CAST(#{userId} AS CHAR)
+     WHERE 1 = 1 AND PP.PROJECT_ID=#{projectId} AND PP.VERSN=1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE='ACTIVE'
+  </update>
+  <!-- 프로젝트 활성 참여자 목록 조회 -->
+  <select id="selectMembers" resultType="com.processmap.project.domain.ProjectRecords$MemberRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectMembers */
+           UPM.PRCM_PROJECT_MEMBER_ID AS PROJECT_MEMBER_ID, UPM.PROJECT_ID, PU.USER_ID,
+           PU.EMAIL, PU.USER_NAME, UPM.PRCM_MEMBER_ROLE_CODE AS MEMBER_ROLE_CODE,
+           UPM.PRCM_MEMBER_STATUS_CODE AS MEMBER_STATUS_CODE
+      FROM USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND UPM.PRCM_MEMBER_STATUS_CODE='ACTIVE'
+     ORDER BY CASE UPM.PRCM_MEMBER_ROLE_CODE WHEN 'OWNER' THEN 0 WHEN 'ADMIN' THEN 1 ELSE 2 END, PU.USER_NAME
+  </select>
+  <!-- 프로젝트 승인 대기 신청 목록 조회 -->
+  <select id="selectMembershipApplications" resultType="com.processmap.project.domain.ProjectRecords$MembershipApplicationRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectMembershipApplications */
+           UPM.PRCM_PROJECT_MEMBER_ID AS PROJECT_MEMBER_ID, UPM.PROJECT_ID, PU.USER_ID,
+           PU.EMAIL, PU.USER_NAME, UPM.PRCM_MEMBER_ROLE_CODE AS MEMBER_ROLE_CODE,
+           UPM.PRCM_MEMBER_STATUS_CODE AS MEMBER_STATUS_CODE,
+           UPM.PRCM_REQUESTED_SHARE_CODE_ID AS REQUESTED_SHARE_CODE_ID, UPM.APLY_DT AS REQUESTED_AT
+      FROM USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND UPM.PRCM_MEMBER_STATUS_CODE='PENDING'
+     ORDER BY UPM.APLY_DT, UPM.PRCM_PROJECT_MEMBER_ID
+  </select>
+  <!-- 프로젝트 참여 신청 단건 조회 -->
+  <select id="selectMembershipApplication" resultType="com.processmap.project.domain.ProjectRecords$MembershipApplicationRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectMembershipApplication */
+           UPM.PRCM_PROJECT_MEMBER_ID AS PROJECT_MEMBER_ID, UPM.PROJECT_ID, PU.USER_ID,
+           PU.EMAIL, PU.USER_NAME, UPM.PRCM_MEMBER_ROLE_CODE AS MEMBER_ROLE_CODE,
+           UPM.PRCM_MEMBER_STATUS_CODE AS MEMBER_STATUS_CODE,
+           UPM.PRCM_REQUESTED_SHARE_CODE_ID AS REQUESTED_SHARE_CODE_ID, UPM.APLY_DT AS REQUESTED_AT
+      FROM USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND UPM.PRCM_PROJECT_MEMBER_ID=#{applicationId}
+  </select>
+  <!-- 승인 또는 반려 직렬화를 위한 프로젝트 참여 신청 잠금 조회 -->
+  <select id="selectMembershipApplicationForUpdate" resultType="com.processmap.project.domain.ProjectRecords$MembershipApplicationRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectMembershipApplicationForUpdate */
+           UPM.PRCM_PROJECT_MEMBER_ID AS PROJECT_MEMBER_ID, UPM.PROJECT_ID, PU.USER_ID,
+           PU.EMAIL, PU.USER_NAME, UPM.PRCM_MEMBER_ROLE_CODE AS MEMBER_ROLE_CODE,
+           UPM.PRCM_MEMBER_STATUS_CODE AS MEMBER_STATUS_CODE,
+           UPM.PRCM_REQUESTED_SHARE_CODE_ID AS REQUESTED_SHARE_CODE_ID, UPM.APLY_DT AS REQUESTED_AT
+      FROM USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND UPM.PRCM_PROJECT_MEMBER_ID=#{applicationId}
+       FOR UPDATE
+  </select>
+  <!-- 프로젝트 활성 참여자 단건 조회 -->
+  <select id="selectMember" resultType="com.processmap.project.domain.ProjectRecords$MemberRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectMember */
+           UPM.PRCM_PROJECT_MEMBER_ID AS PROJECT_MEMBER_ID, UPM.PROJECT_ID, PU.USER_ID,
+           PU.EMAIL, PU.USER_NAME, UPM.PRCM_MEMBER_ROLE_CODE AS MEMBER_ROLE_CODE,
+           UPM.PRCM_MEMBER_STATUS_CODE AS MEMBER_STATUS_CODE
+      FROM USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND PU.USER_ID=#{userId}
+       AND UPM.PRCM_MEMBER_STATUS_CODE='ACTIVE'
+  </select>
+  <!-- 상태와 무관한 프로젝트 참여자 단건 조회 -->
+  <select id="selectMemberAnyStatus" resultType="com.processmap.project.domain.ProjectRecords$MemberRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectMemberAnyStatus */
+           UPM.PRCM_PROJECT_MEMBER_ID AS PROJECT_MEMBER_ID, UPM.PROJECT_ID, PU.USER_ID,
+           PU.EMAIL, PU.USER_NAME, UPM.PRCM_MEMBER_ROLE_CODE AS MEMBER_ROLE_CODE,
+           UPM.PRCM_MEMBER_STATUS_CODE AS MEMBER_STATUS_CODE
+      FROM USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND PU.USER_ID=#{userId}
+  </select>
+  <!-- 프로젝트 참여자 등록 -->
+  <insert id="insertMember">
+    INSERT /* com.processmap.project.mapper.ProjectMapper.insertMember */ INTO USR_PROJECT
+      (USR_UID, PROJECT_ID, AUTH_CD, BASE_YN, APPR_SCD, FRST_INS_DT, FRST_INS_USR_UID,
+       LAST_UPD_DT, LAST_UPD_USR_UID, PRCM_MEMBER_ROLE_CODE, PRCM_MEMBER_STATUS_CODE, PRCM_JOINED_AT)
+    SELECT PU.USR_UID, #{projectId},
+           CASE #{roleCode} WHEN 'OWNER' THEN 'MANAGER' WHEN 'ADMIN' THEN 'MODELER' ELSE 'VIEWER' END,
+           CASE WHEN #{roleCode}='OWNER' THEN 'Y' ELSE 'N' END, 'APPR_SCD_APP',
+           UTC_TIMESTAMP(), PA.USR_UID, UTC_TIMESTAMP(), PA.USR_UID,
+           #{roleCode}, 'ACTIVE', UTC_TIMESTAMP(6)
+      FROM PRCM_USER PU
+      JOIN PRCM_USER PA ON PA.USER_ID=#{actorUserId}
+     WHERE 1 = 1 AND PU.USER_ID=#{userId}
+  </insert>
+  <!-- 공유코드를 사용한 프로젝트 참여 신청 등록 -->
+  <insert id="insertMembershipApplication">
+    INSERT /* com.processmap.project.mapper.ProjectMapper.insertMembershipApplication */ INTO USR_PROJECT
+      (USR_UID, PROJECT_ID, AUTH_CD, BASE_YN, APPR_SCD, APLY_DT, FRST_INS_DT, FRST_INS_USR_UID,
+       LAST_UPD_DT, LAST_UPD_USR_UID, PRCM_MEMBER_ROLE_CODE, PRCM_MEMBER_STATUS_CODE,
+       PRCM_REQUESTED_SHARE_CODE_ID, PRCM_JOINED_AT)
+    SELECT PU.USR_UID, #{projectId},
+           CASE #{roleCode} WHEN 'OWNER' THEN 'MANAGER' WHEN 'ADMIN' THEN 'MODELER' ELSE 'VIEWER' END,
+           'N', NULL, UTC_TIMESTAMP(), UTC_TIMESTAMP(), PU.USR_UID, UTC_TIMESTAMP(), PU.USR_UID,
+           #{roleCode}, 'PENDING', #{shareCodeId}, NULL
+      FROM PRCM_USER PU
+     WHERE 1 = 1 AND PU.USER_ID=#{userId}
+  </insert>
+  <!-- 탈퇴 또는 반려된 사용자의 프로젝트 재신청 처리 -->
+  <update id="reapplyMembership">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.reapplyMembership */ USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+       SET UPM.PRCM_MEMBER_ROLE_CODE=#{roleCode}, UPM.PRCM_MEMBER_STATUS_CODE='PENDING',
+           UPM.PRCM_REQUESTED_SHARE_CODE_ID=#{shareCodeId}, UPM.APLY_DT=UTC_TIMESTAMP(),
+           UPM.PRCM_JOINED_AT=NULL, UPM.TRT_DT=NULL, UPM.TRT_USR_UID=NULL,
+           UPM.LAST_UPD_DT=UTC_TIMESTAMP(), UPM.LAST_UPD_USR_UID=PU.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND PU.USER_ID=#{userId}
+       AND UPM.PRCM_MEMBER_STATUS_CODE IN ('LEFT','REJECTED')
+  </update>
+  <!-- 프로젝트 참여 신청 승인 -->
+  <update id="approveMembershipApplication">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.approveMembershipApplication */ USR_PROJECT UPM
+      JOIN PRCM_USER PA ON PA.USER_ID=#{actorUserId}
+       SET UPM.PRCM_MEMBER_STATUS_CODE='ACTIVE', UPM.PRCM_JOINED_AT=UTC_TIMESTAMP(6),
+           UPM.TRT_DT=UTC_TIMESTAMP(), UPM.TRT_USR_UID=PA.USR_UID,
+           UPM.LAST_UPD_DT=UTC_TIMESTAMP(), UPM.LAST_UPD_USR_UID=PA.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId}
+       AND UPM.PRCM_PROJECT_MEMBER_ID=#{applicationId} AND UPM.PRCM_MEMBER_STATUS_CODE='PENDING'
+  </update>
+  <!-- 프로젝트 참여 신청 반려 -->
+  <update id="rejectMembershipApplication">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.rejectMembershipApplication */ USR_PROJECT UPM
+      JOIN PRCM_USER PA ON PA.USER_ID=#{actorUserId}
+       SET UPM.PRCM_MEMBER_STATUS_CODE='REJECTED', UPM.PRCM_JOINED_AT=NULL,
+           UPM.TRT_DT=UTC_TIMESTAMP(), UPM.TRT_USR_UID=PA.USR_UID,
+           UPM.LAST_UPD_DT=UTC_TIMESTAMP(), UPM.LAST_UPD_USR_UID=PA.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId}
+       AND UPM.PRCM_PROJECT_MEMBER_ID=#{applicationId} AND UPM.PRCM_MEMBER_STATUS_CODE='PENDING'
+  </update>
+  <!-- 직접 참여자 추가를 위한 사용자 이메일 조회 -->
+  <select id="selectUserIdentityByEmail" resultType="com.processmap.project.domain.ProjectRecords$UserIdentityRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectUserIdentityByEmail */ PU.USER_ID, PU.EMAIL, PU.USER_NAME
+      FROM PRCM_USER PU
+      JOIN USR U ON U.USR_UID=PU.USR_UID
+     WHERE 1 = 1
+       AND U.LOGIN_ID = #{email}
+       AND U.PWD IS NOT NULL
+       AND TRIM(U.PWD) &lt;&gt; ''
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </select>
+  <!-- OWNER가 지정한 사용자의 프로젝트 참여 활성화 -->
+  <insert id="upsertDirectMember">
+    INSERT /* com.processmap.project.mapper.ProjectMapper.upsertDirectMember */ INTO USR_PROJECT
+      (USR_UID, PROJECT_ID, AUTH_CD, BASE_YN, APPR_SCD, APLY_DT, TRT_USR_UID, TRT_DT,
+       FRST_INS_DT, FRST_INS_USR_UID, LAST_UPD_DT, LAST_UPD_USR_UID,
+       PRCM_MEMBER_ROLE_CODE, PRCM_MEMBER_STATUS_CODE, PRCM_REQUESTED_SHARE_CODE_ID, PRCM_JOINED_AT)
+    SELECT PU.USR_UID, #{projectId},
+           CASE #{roleCode} WHEN 'OWNER' THEN 'MANAGER' WHEN 'ADMIN' THEN 'MODELER' ELSE 'VIEWER' END,
+           CASE WHEN #{roleCode}='OWNER' THEN 'Y' ELSE 'N' END, 'APPR_SCD_APP', NULL,
+           PA.USR_UID, UTC_TIMESTAMP(), UTC_TIMESTAMP(), PA.USR_UID, UTC_TIMESTAMP(), PA.USR_UID,
+           #{roleCode}, 'ACTIVE', NULL, UTC_TIMESTAMP(6)
+      FROM PRCM_USER PU
+      JOIN PRCM_USER PA ON PA.USER_ID=#{actorUserId}
+     WHERE 1 = 1 AND PU.USER_ID=#{userId}
+    ON DUPLICATE KEY UPDATE PRCM_MEMBER_ROLE_CODE=#{roleCode}, PRCM_MEMBER_STATUS_CODE='ACTIVE',
+       PRCM_REQUESTED_SHARE_CODE_ID=NULL, APLY_DT=NULL, PRCM_JOINED_AT=UTC_TIMESTAMP(6),
+       TRT_DT=UTC_TIMESTAMP(), TRT_USR_UID=VALUES(TRT_USR_UID),
+       LAST_UPD_DT=UTC_TIMESTAMP(), LAST_UPD_USR_UID=VALUES(LAST_UPD_USR_UID)
+  </insert>
+  <!-- 탈퇴 또는 비활성 참여자 재참여 처리 -->
+  <update id="reactivateMember">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.reactivateMember */ USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+      JOIN PRCM_USER PA ON PA.USER_ID=#{actorUserId}
+       SET UPM.PRCM_MEMBER_ROLE_CODE=#{roleCode}, UPM.PRCM_MEMBER_STATUS_CODE='ACTIVE',
+           UPM.PRCM_JOINED_AT=UTC_TIMESTAMP(6), UPM.LAST_UPD_DT=UTC_TIMESTAMP(),
+           UPM.LAST_UPD_USR_UID=PA.USR_UID
+     WHERE 1 = 1
+       AND UPM.PROJECT_ID = #{projectId}
+       AND PU.USER_ID = #{userId}
+       AND (UPM.PRCM_MEMBER_STATUS_CODE IS NULL OR UPM.PRCM_MEMBER_STATUS_CODE &lt;&gt; 'ACTIVE')
+  </update>
+  <!-- 프로젝트 참여자 역할 수정 -->
+  <update id="updateMemberRole">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.updateMemberRole */ USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+      JOIN PRCM_USER PA ON PA.USER_ID=#{actorUserId}
+       SET UPM.PRCM_MEMBER_ROLE_CODE=#{roleCode}, UPM.LAST_UPD_DT=UTC_TIMESTAMP(),
+           UPM.LAST_UPD_USR_UID=PA.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND PU.USER_ID=#{memberUserId}
+       AND UPM.PRCM_MEMBER_STATUS_CODE='ACTIVE'
+  </update>
+  <!-- 프로젝트 참여자 탈퇴 처리 -->
+  <update id="leaveMember">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.leaveMember */ USR_PROJECT UPM
+      JOIN PRCM_USER PU ON PU.USR_UID=UPM.USR_UID
+      JOIN PRCM_USER PA ON PA.USER_ID=#{actorUserId}
+       SET UPM.PRCM_MEMBER_STATUS_CODE='LEFT', UPM.LAST_UPD_DT=UTC_TIMESTAMP(),
+           UPM.LAST_UPD_USR_UID=PA.USR_UID
+     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND PU.USER_ID=#{memberUserId}
+       AND UPM.PRCM_MEMBER_STATUS_CODE='ACTIVE'
+  </update>
+  <!-- 프로젝트 공유코드 다음 버전 조회 -->
+  <select id="selectNextShareCodeVersion" resultType="int">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectNextShareCodeVersion */ COALESCE(MAX(PSC.CODE_VERSION_NO),0)+1
+      FROM PRCM_PROJECT_SHARE_CODE PSC WHERE 1 = 1 AND PSC.PROJECT_ID=#{projectId}
+  </select>
+  <!-- 프로젝트 공유코드 등록 -->
+  <insert id="insertShareCode">
+    INSERT /* com.processmap.project.mapper.ProjectMapper.insertShareCode */ INTO PRCM_PROJECT_SHARE_CODE
+      (PROJECT_ID, CREATED_BY_USER_ID, CODE_HASH, CODE_VERSION_NO, GRANT_ROLE_CODE, ACTIVE_YN, EXPIRES_AT, MAX_USE_COUNT)
+    VALUES (#{projectId}, #{createdByUserId}, #{codeHash}, #{codeVersionNo}, #{roleCode}, 'Y', #{expiresAt}, #{maxUseCount})
+  </insert>
+  <!-- 해시로 공유코드 조회 -->
+  <select id="selectShareCodeByHash" resultType="com.processmap.project.domain.ProjectRecords$ShareCodeRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectShareCodeByHash */ PSC.PROJECT_SHARE_CODE_ID, PSC.PROJECT_ID, PSC.CODE_HASH, PSC.CODE_VERSION_NO,
+           PSC.GRANT_ROLE_CODE, PSC.ACTIVE_YN, PSC.EXPIRES_AT, PSC.MAX_USE_COUNT, PSC.USE_COUNT
+      FROM PRCM_PROJECT_SHARE_CODE PSC WHERE 1 = 1 AND PSC.CODE_HASH=#{codeHash}
+  </select>
+  <!-- 공유코드 참여 처리를 위한 행 잠금 조회 -->
+  <select id="selectShareCodeByHashForUpdate" resultType="com.processmap.project.domain.ProjectRecords$ShareCodeRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectShareCodeByHashForUpdate */ PSC.PROJECT_SHARE_CODE_ID,
+           PSC.PROJECT_ID, PSC.CODE_HASH, PSC.CODE_VERSION_NO, PSC.GRANT_ROLE_CODE, PSC.ACTIVE_YN,
+           PSC.EXPIRES_AT, PSC.MAX_USE_COUNT, PSC.USE_COUNT
+      FROM PRCM_PROJECT_SHARE_CODE PSC
+     WHERE 1 = 1 AND PSC.CODE_HASH=#{codeHash}
+       FOR UPDATE
+  </select>
+  <!-- 프로젝트 활성 공유코드 목록 조회 -->
+  <select id="selectShareCodes" resultType="com.processmap.project.domain.ProjectRecords$ShareCodeRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectShareCodes */ PSC.PROJECT_SHARE_CODE_ID, PSC.PROJECT_ID, PSC.CODE_HASH, PSC.CODE_VERSION_NO,
+           PSC.GRANT_ROLE_CODE, PSC.ACTIVE_YN, PSC.EXPIRES_AT, PSC.MAX_USE_COUNT, PSC.USE_COUNT
+      FROM PRCM_PROJECT_SHARE_CODE PSC WHERE 1 = 1 AND PSC.PROJECT_ID=#{projectId} AND PSC.ACTIVE_YN='Y'
+     ORDER BY PSC.CODE_VERSION_NO DESC
+  </select>
+  <!-- 공유코드 사용 횟수 원자적 증가 -->
+  <update id="consumeShareCode">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.consumeShareCode */ PRCM_PROJECT_SHARE_CODE PSC
+       SET PSC.USE_COUNT=PSC.USE_COUNT+1
+     WHERE 1 = 1 AND PSC.PROJECT_SHARE_CODE_ID=#{shareCodeId} AND PSC.ACTIVE_YN='Y'
+       AND (PSC.EXPIRES_AT IS NULL OR PSC.EXPIRES_AT &gt; #{now}) AND (PSC.MAX_USE_COUNT IS NULL OR PSC.USE_COUNT &lt; PSC.MAX_USE_COUNT)
+  </update>
+  <!-- 프로젝트 소속 공유코드 폐기 -->
+  <update id="revokeShareCode">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.revokeShareCode */ PRCM_PROJECT_SHARE_CODE PSC
+       SET PSC.ACTIVE_YN='N', PSC.REVOKED_AT=#{now}
+     WHERE 1 = 1 AND PSC.PROJECT_ID=#{projectId} AND PSC.PROJECT_SHARE_CODE_ID=#{shareCodeId} AND PSC.ACTIVE_YN='Y'
+  </update>
+  <!-- 사용자가 마지막으로 조회한 승인 프로젝트 조회 -->
+  <select id="selectLastViewedProject" resultType="com.processmap.project.domain.ProjectRecords$ProjectRecord">
+    SELECT /* com.processmap.project.mapper.ProjectMapper.selectLastViewedProject */ <include refid="projectColumns"/>
+      FROM PRCM_USER PU
+      JOIN USR U ON U.USR_UID = PU.USR_UID
+      JOIN PROJECT PP ON PP.PROJECT_ID = U.PROJECT_ID
+      JOIN USR_PROJECT UPM ON UPM.PROJECT_ID = PP.PROJECT_ID AND UPM.USR_UID = PU.USR_UID
+      JOIN PRCM_USER POU
+        ON POU.USR_UID = PP.USR_UID
+        OR CAST(POU.USER_ID AS CHAR) = PP.USR_UID
+     WHERE 1 = 1
+       AND PU.USER_ID = #{userId}
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+       AND UPM.PRCM_MEMBER_STATUS_CODE = 'ACTIVE'
+       AND PP.VERSN = 1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE = 'ACTIVE'
+  </select>
+  <!-- 사용자의 마지막 조회 프로젝트 갱신 -->
+  <update id="updateLastViewedProject">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.updateLastViewedProject */ PRCM_USER PU
+       SET PU.LAST_VIEWED_PROJECT_ID=#{projectId}, PU.UPDATED_AT=UTC_TIMESTAMP()
+     WHERE 1 = 1 AND PU.USER_ID=#{userId} AND PU.USER_STATUS_CODE='ACTIVE'
+  </update>
+  <update id="updateUsrDefaultProject">
+    UPDATE /* com.processmap.project.mapper.ProjectMapper.updateUsrDefaultProject */
+           USR U
+      JOIN PRCM_USER PU
+        ON PU.USR_UID = U.USR_UID
+       SET U.PROJECT_ID = #{projectId},
+           U.LAST_UPD_DT = UTC_TIMESTAMP(),
+           U.LAST_UPD_USR_UID = U.USR_UID
+     WHERE 1 = 1
+       AND PU.USER_ID = #{userId}
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </update>
+  <!-- 신규 사용자 개인 프로젝트의 기본 Process Map 등록 -->
+  <insert id="insertDefaultProcessMap">
+    INSERT /* com.processmap.project.mapper.ProjectMapper.insertDefaultProcessMap */ INTO PRCM_PROCESS_MAP
+      (PROJECT_ID, PROCESS_MAP_KEY, PROCESS_MAP_NAME, DESCRIPTION, HIDE_PROCESS_IDS_YN,
+       SHOW_PHASE_SEPARATORS_YN, PAPER_SIZE_CODE, DISPLAY_ORDER, VERSION_NO, CREATED_BY, UPDATED_BY)
+    VALUES (#{projectId}, 'main', 'Main Process Map', '개인 업무 프로세스를 작성하는 기본 맵입니다.', 'N',
+       'Y', 'A4', 0, 0, #{userId}, #{userId})
+  </insert>
+  <insert id="insertDefaultProcessMapIfMissing">
+    INSERT /* com.processmap.project.mapper.ProjectMapper.insertDefaultProcessMapIfMissing */ INTO PRCM_PROCESS_MAP
+      (PROJECT_ID, PROCESS_MAP_KEY, PROCESS_MAP_NAME, DESCRIPTION, HIDE_PROCESS_IDS_YN,
+       SHOW_PHASE_SEPARATORS_YN, PAPER_SIZE_CODE, DISPLAY_ORDER, VERSION_NO, CREATED_BY, UPDATED_BY)
+    SELECT #{projectId}, 'main', 'Main Process Map', '프로젝트의 기본 프로세스 맵입니다.', 'N',
+           'Y', 'A4', 0, 0, #{userId}, #{userId}
+      FROM DUAL
+     WHERE NOT EXISTS (
+           SELECT 1
+             FROM PRCM_PROCESS_MAP PM
+            WHERE PM.PROJECT_ID = #{projectId}
+     )
+  </insert>
+</mapper>

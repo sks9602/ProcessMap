@@ -1,9 +1,31 @@
 
-import { Coordinates, LinkType, NodeData, NodeType } from '../types';
+import { Coordinates, LinkType, NodeData, NodeType, type LinkData } from '../types';
 
 export interface SegmentHandle extends Coordinates {
     isVertical: boolean;
     handleIndex: number;
+}
+
+export const UNIT_PROCESS_HEADER_HEIGHT = 20;
+
+type ConnectionAnchorNode = Pick<NodeData, 'X' | 'Y' | 'WIDTH' | 'HEIGHT'>
+  & Partial<Pick<NodeData, 'TYPE' | 'PROCESS_ID'>>;
+
+/** Returns visible connection guide anchors for one process object. */
+export function getConnectionAnchorCandidates(node: ConnectionAnchorNode, includeUnitProcessIdAnchors = true): Coordinates[] {
+  const anchors: Coordinates[] = [
+    { X: 0.5, Y: 0 },
+    { X: 1, Y: 0.5 },
+    { X: 0.5, Y: 1 },
+    { X: 0, Y: 0.5 },
+  ];
+
+  if (includeUnitProcessIdAnchors && node.TYPE === NodeType.UNIT_PROCESS && node.PROCESS_ID) {
+    const processIdCenterY = Math.min(1, UNIT_PROCESS_HEADER_HEIGHT / 2 / node.HEIGHT);
+    anchors.push({ X: 0, Y: processIdCenterY }, { X: 1, Y: processIdCenterY });
+  }
+
+  return anchors;
 }
 
 export const isPointInRect = (x: number, y: number, rect: { X: number, Y: number, WIDTH: number, HEIGHT: number }): boolean => {
@@ -22,15 +44,10 @@ export const isPointOnRectBorder = (x: number, y: number, rect: { X: number, Y: 
     return false;
 };
 
-/** Finds the closest border position, snapping near each side midpoint while preserving edge sliding. */
-export const getNearestPerimeterPoint = (node: {X: number, Y: number, WIDTH: number, HEIGHT: number, TYPE?: string}, targetX: number, targetY: number): Coordinates => {
-  if (node.TYPE === NodeType.DECISION) {
-      const anchors: Coordinates[] = [
-          { X: 0.5, Y: 0 },
-          { X: 1, Y: 0.5 },
-          { X: 0.5, Y: 1 },
-          { X: 0, Y: 0.5 }
-      ];
+/** Finds the closest valid border anchor, including fixed circular and Process ID side-center anchors. */
+export const getNearestPerimeterPoint = (node: ConnectionAnchorNode, targetX: number, targetY: number, includeUnitProcessIdAnchors = true): Coordinates => {
+  if (node.TYPE === NodeType.DECISION || node.TYPE === NodeType.START || node.TYPE === NodeType.END) {
+      const anchors = getConnectionAnchorCandidates(node, includeUnitProcessIdAnchors);
 
       return anchors.reduce((nearest, candidate) => {
           const nearestX = node.X + node.WIDTH * nearest.X;
@@ -72,6 +89,16 @@ export const getNearestPerimeterPoint = (node: {X: number, Y: number, WIDTH: num
   if (Math.abs(anchorX - 0.5) < midpointSnapThreshold) anchorX = 0.5;
   if (Math.abs(anchorY - 0.5) < midpointSnapThreshold) anchorY = 0.5;
 
+  if (
+    includeUnitProcessIdAnchors
+    && node.TYPE === NodeType.UNIT_PROCESS
+    && node.PROCESS_ID
+    && (anchorX === 0 || anchorX === 1)
+    && Math.abs(targetY - (node.Y + UNIT_PROCESS_HEADER_HEIGHT / 2)) <= 10
+  ) {
+    anchorY = Math.min(1, UNIT_PROCESS_HEADER_HEIGHT / 2 / node.HEIGHT);
+  }
+
   return { X: anchorX, Y: anchorY };
 };
 
@@ -89,6 +116,79 @@ export const getAbsoluteAnchor = (node: NodeData, relative: Coordinates | undefi
     Y: node.Y + node.HEIGHT * relative.Y
   };
 };
+
+export interface NodePositionUpdate {
+  id: string;
+  x: number;
+  y: number;
+}
+
+/**
+ * Snaps a moving selection so near-horizontal or near-vertical Straight Lines
+ * become mathematically axis-aligned without changing the selection's shape.
+ */
+export function snapNodeMoveToStraightLinks(
+  nodes: NodeData[],
+  links: LinkData[],
+  updates: NodePositionUpdate[],
+  threshold = 5,
+): NodePositionUpdate[] {
+  if (updates.length === 0 || threshold < 0) return updates;
+
+  const movedIds = new Set(updates.map(update => update.id));
+  const updateById = new Map(updates.map(update => [update.id, update]));
+  const proposedNodes = new Map(nodes.map(node => {
+    const update = updateById.get(node.ID);
+    return [node.ID, update ? { ...node, X: update.x, Y: update.y } : node];
+  }));
+  const candidates: Array<{ axis: 'x' | 'y'; correction: number }> = [];
+
+  links.forEach(link => {
+    if (link.TYPE !== LinkType.STRAIGHT) return;
+    const sourceMoved = movedIds.has(link.SOURCE_ID);
+    const targetMoved = movedIds.has(link.TARGET_ID);
+    if (sourceMoved === targetMoved) return;
+
+    const source = proposedNodes.get(link.SOURCE_ID);
+    const target = proposedNodes.get(link.TARGET_ID);
+    if (!source || !target) return;
+
+    const facing = getFacingConnectionAnchors(source, target);
+    const sourceAnchor = link.SOURCE_ANCHOR
+      ? normalizeConnectionAnchor(source, link.SOURCE_ANCHOR)
+      : facing.source;
+    const targetAnchor = link.TARGET_ANCHOR
+      ? normalizeConnectionAnchor(target, link.TARGET_ANCHOR)
+      : facing.target;
+    const start = getAbsoluteAnchor(source, sourceAnchor);
+    const end = getAbsoluteAnchor(target, targetAnchor);
+    const deltaX = end.X - start.X;
+    const deltaY = end.Y - start.Y;
+
+    if (Math.abs(deltaY) <= threshold && Math.abs(deltaX) >= Math.abs(deltaY)) {
+      candidates.push({ axis: 'y', correction: sourceMoved ? deltaY : -deltaY });
+    } else if (Math.abs(deltaX) <= threshold && Math.abs(deltaY) > Math.abs(deltaX)) {
+      candidates.push({ axis: 'x', correction: sourceMoved ? deltaX : -deltaX });
+    }
+  });
+
+  if (candidates.length === 0) return updates;
+  const selected = candidates.reduce((best, candidate) =>
+    Math.abs(candidate.correction) < Math.abs(best.correction) ? candidate : best,
+  );
+
+  return updates.map(update => ({
+    ...update,
+    x: selected.axis === 'x' ? update.x + selected.correction : update.x,
+    y: selected.axis === 'y' ? update.y + selected.correction : update.y,
+  }));
+}
+
+/** Normalizes a stored relative anchor onto the object's currently valid perimeter positions. */
+export function normalizeConnectionAnchor(node: NodeData, relative: Coordinates): Coordinates {
+  const absolute = getAbsoluteAnchor(node, relative);
+  return getNearestPerimeterPoint(node, absolute.X, absolute.Y);
+}
 
 /** Selects matching side-center anchors from the dominant direction between two nodes. */
 export const getFacingConnectionAnchors = (source: NodeData, target: NodeData): { source: Coordinates, target: Coordinates } => {
@@ -122,22 +222,40 @@ const getAnchorSide = (rel: Coordinates): 'top' | 'bottom' | 'left' | 'right' =>
   return 'bottom';
 };
 
-const getIntersection = (p1: Coordinates, p2: Coordinates, p3: Coordinates, p4: Coordinates): Coordinates | null => {
-    const d = (p2.X - p1.X) * (p4.Y - p3.Y) - (p2.Y - p1.Y) * (p4.X - p3.X);
-    if (d === 0) return null;
+/** Returns a proper crossing or the midpoint of one collinear overlap. */
+const getSegmentIntersection = (p1: Coordinates, p2: Coordinates, p3: Coordinates, p4: Coordinates): Coordinates | null => {
+    const rx = p2.X - p1.X;
+    const ry = p2.Y - p1.Y;
+    const sx = p4.X - p3.X;
+    const sy = p4.Y - p3.Y;
+    const cross = rx * sy - ry * sx;
+    const qpx = p3.X - p1.X;
+    const qpy = p3.Y - p1.Y;
+    const epsilon = 0.0001;
 
-    const u = ((p3.X - p1.X) * (p4.Y - p3.Y) - (p3.Y - p1.Y) * (p4.X - p3.X)) / d;
-    const v = ((p3.X - p1.X) * (p2.Y - p1.Y) - (p3.Y - p1.Y) * (p2.X - p1.X)) / d;
-
-    if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
-        return {
-            X: p1.X + u * (p2.X - p1.X),
-            Y: p1.Y + u * (p2.Y - p1.Y)
-        };
+    // Parallel non-collinear segments never meet; collinear segments use one stable overlap midpoint.
+    if (Math.abs(cross) < epsilon) {
+        if (Math.abs(qpx * ry - qpy * rx) >= epsilon) return null;
+        const lengthSquared = rx * rx + ry * ry;
+        if (lengthSquared < epsilon) return null;
+        const t0 = (qpx * rx + qpy * ry) / lengthSquared;
+        const t1 = t0 + (sx * rx + sy * ry) / lengthSquared;
+        const overlapStart = Math.max(0, Math.min(t0, t1));
+        const overlapEnd = Math.min(1, Math.max(t0, t1));
+        if (overlapStart > overlapEnd) return null;
+        const midpoint = (overlapStart + overlapEnd) / 2;
+        return { X: p1.X + midpoint * rx, Y: p1.Y + midpoint * ry };
     }
-    return null;
+
+    // Non-parallel segments meet only when both finite segment parameters are in range.
+    const currentParameter = (qpx * sy - qpy * sx) / cross;
+    const obstacleParameter = (qpx * ry - qpy * rx) / cross;
+    if (currentParameter < 0 || currentParameter > 1 || obstacleParameter < 0 || obstacleParameter > 1) return null;
+    return { X: p1.X + currentParameter * rx, Y: p1.Y + currentParameter * ry };
 };
 
+/** Parses the basic M/L connector representation into ordered segment vertices. */
+/** Parses the basic M/L connector representation into ordered segment vertices. */
 export const parsePathToPoints = (pathStr: string): Coordinates[] => {
     if (!pathStr) return [];
     // Simple parser for M and L commands
@@ -151,70 +269,103 @@ export const parsePathToPoints = (pathStr: string): Coordinates[] => {
     return points;
 };
 
+/** Adds deterministic circular bridge arcs where this connector crosses earlier basic paths. */
 export const generatePathWithJumps = (
     currentPathPoints: Coordinates[], 
     otherLinkPaths: string[]
 ): string => {
     if (currentPathPoints.length < 2) return '';
 
-    // Convert other paths to segments
-    const otherSegments: {p1: Coordinates, p2: Coordinates}[] = [];
+    // Preserve connector-level endpoint metadata so internal elbow corners remain valid crossings.
+    const otherSegments: {p1: Coordinates, p2: Coordinates, isConnectorStart: boolean, isConnectorEnd: boolean}[] = [];
     for (const pStr of otherLinkPaths) {
         const pts = parsePathToPoints(pStr);
         for (let i = 0; i < pts.length - 1; i++) {
-            otherSegments.push({ p1: pts[i], p2: pts[i+1] });
+            otherSegments.push({
+                p1: pts[i],
+                p2: pts[i+1],
+                isConnectorStart: i === 0,
+                isConnectorEnd: i === pts.length - 2,
+            });
         }
     }
 
-    let finalPath = `M ${currentPathPoints[0].X} ${currentPathPoints[0].Y}`;
     const JUMP_RADIUS = 6;
+    const ENDPOINT_CLEARANCE = JUMP_RADIUS + 2;
+    const MIN_JUMP_SPACING = JUMP_RADIUS * 2 + 2;
+    let finalPath = `M ${currentPathPoints[0].X} ${currentPathPoints[0].Y}`;
+    let occupiedCurrentSegmentStart = 0;
 
     for (let i = 0; i < currentPathPoints.length - 1; i++) {
         const p1 = currentPathPoints[i];
         const p2 = currentPathPoints[i+1];
-        
-        // Determine orientation of current segment
-        const isVertical = Math.abs(p1.X - p2.X) < 0.1;
+        const deltaX = p2.X - p1.X;
+        const deltaY = p2.Y - p1.Y;
+        const segmentLength = Math.hypot(deltaX, deltaY);
+        if (segmentLength < 0.0001) continue;
+        const protectedCurrentSegmentStart = occupiedCurrentSegmentStart;
+        occupiedCurrentSegmentStart = 0;
 
-        // Rule: Only Vertical segments jump over Horizontal segments.
-        if (!isVertical) {
-             finalPath += ` L ${p2.X} ${p2.Y}`;
-             continue;
-        }
-        
-        // Find intersections on this segment (p1 -> p2)
+        // Collect crossings that leave enough straight line on both involved segments for a full bridge.
         const intersections: { pt: Coordinates, dist: number }[] = [];
-        
         for (const seg of otherSegments) {
-            const isObstacleHorizontal = Math.abs(seg.p1.Y - seg.p2.Y) < 0.1;
-            
-            if (isObstacleHorizontal) {
-                const intersect = getIntersection(p1, p2, seg.p1, seg.p2);
-                if (intersect) {
-                    const distToStart = Math.hypot(intersect.X - p1.X, intersect.Y - p1.Y);
-                    const distToEnd = Math.hypot(intersect.X - p2.X, intersect.Y - p2.Y);
-                    
-                    if (distToStart > 1 && distToEnd > 1) {
-                        intersections.push({ pt: intersect, dist: distToStart });
-                    }
-                }
-            }
+            const intersect = getSegmentIntersection(p1, p2, seg.p1, seg.p2);
+            if (!intersect) continue;
+            const currentStartDistance = Math.hypot(intersect.X - p1.X, intersect.Y - p1.Y);
+            const currentEndDistance = Math.hypot(intersect.X - p2.X, intersect.Y - p2.Y);
+            const obstacleStartDistance = Math.hypot(intersect.X - seg.p1.X, intersect.Y - seg.p1.Y);
+            const obstacleEndDistance = Math.hypot(intersect.X - seg.p2.X, intersect.Y - seg.p2.Y);
+            const nearCurrentConnectorStart = i === 0 && currentStartDistance <= ENDPOINT_CLEARANCE;
+            const nearCurrentConnectorEnd = i === currentPathPoints.length - 2 && currentEndDistance <= ENDPOINT_CLEARANCE;
+            const alreadyHandledAtPreviousCorner = i > 0 && (
+                protectedCurrentSegmentStart > 0
+                    ? currentStartDistance - JUMP_RADIUS <= protectedCurrentSegmentStart
+                    : currentStartDistance < 0.0001
+            );
+            const nearObstacleConnectorStart = seg.isConnectorStart && obstacleStartDistance <= ENDPOINT_CLEARANCE;
+            const nearObstacleConnectorEnd = seg.isConnectorEnd && obstacleEndDistance <= ENDPOINT_CLEARANCE;
+            if (nearCurrentConnectorStart || nearCurrentConnectorEnd || alreadyHandledAtPreviousCorner || nearObstacleConnectorStart || nearObstacleConnectorEnd) continue;
+            intersections.push({ pt: intersect, dist: currentStartDistance });
         }
 
+        // Sort, deduplicate identical crossings, and merge bridge arcs that would overlap visually.
         intersections.sort((a, b) => a.dist - b.dist);
+        const separatedIntersections: { pt: Coordinates, dist: number }[] = [];
+        intersections.forEach(intersection => {
+            const previous = separatedIntersections.at(-1);
+            if (!previous || intersection.dist - previous.dist >= MIN_JUMP_SPACING) separatedIntersections.push(intersection);
+        });
 
-        if (intersections.length === 0) {
+        if (separatedIntersections.length === 0) {
             finalPath += ` L ${p2.X} ${p2.Y}`;
         } else {
-            const sign = p2.Y > p1.Y ? 1 : -1;
-            
-            for (const { pt } of intersections) {
-                const jumpStart = pt.Y - (sign * JUMP_RADIUS);
-                finalPath += ` L ${pt.X} ${jumpStart}`;
-                const jumpEnd = pt.Y + (sign * JUMP_RADIUS);
-                finalPath += ` A ${JUMP_RADIUS} ${JUMP_RADIUS} 0 0 1 ${pt.X} ${jumpEnd}`;
+            const unitX = deltaX / segmentLength;
+            const unitY = deltaY / segmentLength;
+            let endedWithCornerBridge = false;
+            for (const { pt } of separatedIntersections) {
+                const isInternalCurrentCorner = i < currentPathPoints.length - 2
+                    && Math.hypot(pt.X - p2.X, pt.Y - p2.Y) < 0.0001;
+                if (isInternalCurrentCorner) {
+                    const nextPoint = currentPathPoints[i + 2];
+                    const nextDeltaX = nextPoint.X - p2.X;
+                    const nextDeltaY = nextPoint.Y - p2.Y;
+                    const nextLength = Math.hypot(nextDeltaX, nextDeltaY);
+                    if (nextLength >= 0.0001) {
+                        const jumpStart = { X: pt.X - unitX * JUMP_RADIUS, Y: pt.Y - unitY * JUMP_RADIUS };
+                        const jumpEnd = { X: pt.X + (nextDeltaX / nextLength) * JUMP_RADIUS, Y: pt.Y + (nextDeltaY / nextLength) * JUMP_RADIUS };
+                        finalPath += ` L ${jumpStart.X} ${jumpStart.Y}`;
+                        finalPath += ` A ${JUMP_RADIUS} ${JUMP_RADIUS} 0 0 1 ${jumpEnd.X} ${jumpEnd.Y}`;
+                        occupiedCurrentSegmentStart = JUMP_RADIUS;
+                        endedWithCornerBridge = true;
+                        break;
+                    }
+                }
+                const jumpStart = { X: pt.X - unitX * JUMP_RADIUS, Y: pt.Y - unitY * JUMP_RADIUS };
+                const jumpEnd = { X: pt.X + unitX * JUMP_RADIUS, Y: pt.Y + unitY * JUMP_RADIUS };
+                finalPath += ` L ${jumpStart.X} ${jumpStart.Y}`;
+                finalPath += ` A ${JUMP_RADIUS} ${JUMP_RADIUS} 0 0 1 ${jumpEnd.X} ${jumpEnd.Y}`;
             }
-            finalPath += ` L ${p2.X} ${p2.Y}`;
+            if (!endedWithCornerBridge) finalPath += ` L ${p2.X} ${p2.Y}`;
         }
     }
 
@@ -232,7 +383,8 @@ const getQuadrant = (start: Coordinates, end: Coordinates) => {
     return 4; // Right/Down (dy > 0)
 };
 
-export const getSmartElbowPath = (
+/** Preserves the previous route model as a compatibility fallback for persisted control points. */
+const getLegacySmartElbowPath = (
   start: Coordinates, 
   end: Coordinates, 
   startSide: 'top'|'bottom'|'left'|'right', 
@@ -686,6 +838,242 @@ export const getSmartElbowPath = (
   return { path: d, points: optimized, segmentHandles: handles };
 };
 
+type ConnectionSide = 'top' | 'bottom' | 'left' | 'right';
+
+interface RoutingRect {
+  X: number;
+  Y: number;
+  WIDTH: number;
+  HEIGHT: number;
+}
+
+const ELBOW_CLEARANCE = 20;
+const GEOMETRY_EPSILON = 0.001;
+
+/** Returns the outward unit vector for one object edge. */
+function getSideDirection(side: ConnectionSide): Coordinates {
+  switch (side) {
+    case 'top': return { X: 0, Y: -1 };
+    case 'right': return { X: 1, Y: 0 };
+    case 'bottom': return { X: 0, Y: 1 };
+    case 'left': return { X: -1, Y: 0 };
+  }
+}
+
+/** Removes duplicate and collinear vertices without changing the routed shape. */
+function optimizeOrthogonalPoints(points: Coordinates[]): Coordinates[] {
+  const optimized: Coordinates[] = [];
+
+  points.forEach((point) => {
+    const previous = optimized.at(-1);
+    if (previous && Math.abs(previous.X - point.X) < GEOMETRY_EPSILON && Math.abs(previous.Y - point.Y) < GEOMETRY_EPSILON) return;
+
+    const beforePrevious = optimized.at(-2);
+    if (beforePrevious && previous) {
+      const collinearX = Math.abs(beforePrevious.X - previous.X) < GEOMETRY_EPSILON
+        && Math.abs(previous.X - point.X) < GEOMETRY_EPSILON;
+      const collinearY = Math.abs(beforePrevious.Y - previous.Y) < GEOMETRY_EPSILON
+        && Math.abs(previous.Y - point.Y) < GEOMETRY_EPSILON;
+      if (collinearX || collinearY) {
+        optimized[optimized.length - 1] = point;
+        return;
+      }
+    }
+
+    optimized.push(point);
+  });
+
+  return optimized;
+}
+
+/** Reports whether an orthogonal segment passes through a rectangle's open interior. */
+function segmentCrossesRectInterior(start: Coordinates, end: Coordinates, rect: RoutingRect): boolean {
+  const left = rect.X;
+  const right = rect.X + rect.WIDTH;
+  const top = rect.Y;
+  const bottom = rect.Y + rect.HEIGHT;
+
+  if (Math.abs(start.Y - end.Y) < GEOMETRY_EPSILON) {
+    if (start.Y <= top + GEOMETRY_EPSILON || start.Y >= bottom - GEOMETRY_EPSILON) return false;
+    return Math.max(Math.min(start.X, end.X), left) < Math.min(Math.max(start.X, end.X), right) - GEOMETRY_EPSILON;
+  }
+
+  if (Math.abs(start.X - end.X) < GEOMETRY_EPSILON) {
+    if (start.X <= left + GEOMETRY_EPSILON || start.X >= right - GEOMETRY_EPSILON) return false;
+    return Math.max(Math.min(start.Y, end.Y), top) < Math.min(Math.max(start.Y, end.Y), bottom) - GEOMETRY_EPSILON;
+  }
+
+  return true;
+}
+
+/** Validates orthogonality, required endpoint directions, and object-interior clearance. */
+function isValidDirectedRoute(
+  points: Coordinates[],
+  sourceDirection: Coordinates,
+  targetDirection: Coordinates,
+  obstacles: RoutingRect[],
+): boolean {
+  if (points.length < 2) return false;
+
+  for (let index = 1; index < points.length; index += 1) {
+    const previous = points[index - 1];
+    const current = points[index];
+    const deltaX = current.X - previous.X;
+    const deltaY = current.Y - previous.Y;
+    if (Math.abs(deltaX) >= GEOMETRY_EPSILON && Math.abs(deltaY) >= GEOMETRY_EPSILON) return false;
+    if (obstacles.some((rect) => segmentCrossesRectInterior(previous, current, rect))) return false;
+  }
+
+  const first = points[1];
+  const firstDelta = { X: first.X - points[0].X, Y: first.Y - points[0].Y };
+  if (firstDelta.X * sourceDirection.X + firstDelta.Y * sourceDirection.Y <= GEOMETRY_EPSILON) return false;
+
+  const last = points.at(-1)!;
+  const beforeLast = points.at(-2)!;
+  const finalDelta = { X: last.X - beforeLast.X, Y: last.Y - beforeLast.Y };
+  const targetApproach = { X: -targetDirection.X, Y: -targetDirection.Y };
+  return finalDelta.X * targetApproach.X + finalDelta.Y * targetApproach.Y > GEOMETRY_EPSILON;
+}
+
+/** Calculates route length after bend count has been minimized. */
+function getOrthogonalRouteLength(points: Coordinates[]): number {
+  return points.slice(1).reduce((length, point, index) => {
+    const previous = points[index];
+    return length + Math.abs(point.X - previous.X) + Math.abs(point.Y - previous.Y);
+  }, 0);
+}
+
+/** Prefers visually balanced corridors when bend count and length are identical. */
+function getOrthogonalRouteBalance(points: Coordinates[], start: Coordinates, end: Coordinates): number {
+  const centerX = (start.X + end.X) / 2;
+  const centerY = (start.Y + end.Y) / 2;
+  return points.slice(1, -1).reduce(
+    (distance, point) => distance + Math.abs(point.X - centerX) + Math.abs(point.Y - centerY),
+    0,
+  );
+}
+
+/** Applies persisted draggable segment coordinates to internal route segments. */
+function applyElbowControlPoints(points: Coordinates[], controlPoints: number[]): Coordinates[] {
+  if (controlPoints.length === 0 || points.length < 4) return points;
+  const adjusted = points.map((point) => ({ ...point }));
+  let controlIndex = 0;
+
+  for (let index = 1; index < adjusted.length - 2 && controlIndex < controlPoints.length; index += 1) {
+    const start = adjusted[index];
+    const end = adjusted[index + 1];
+    const value = controlPoints[controlIndex];
+    if (value === undefined) continue;
+    if (Math.abs(start.X - end.X) < GEOMETRY_EPSILON) {
+      start.X = value;
+      end.X = value;
+    } else {
+      start.Y = value;
+      end.Y = value;
+    }
+    controlIndex += 1;
+  }
+
+  return optimizeOrthogonalPoints(adjusted);
+}
+
+/** Builds draggable handles for every internal corridor segment. */
+function getElbowSegmentHandles(points: Coordinates[]): SegmentHandle[] {
+  const handles: SegmentHandle[] = [];
+  let handleIndex = 0;
+
+  for (let index = 1; index < points.length - 2; index += 1) {
+    const start = points[index];
+    const end = points[index + 1];
+    const isVertical = Math.abs(start.X - end.X) < GEOMETRY_EPSILON;
+    handles.push({
+      X: (start.X + end.X) / 2,
+      Y: (start.Y + end.Y) / 2,
+      isVertical,
+      handleIndex,
+    });
+    handleIndex += 1;
+  }
+
+  return handles;
+}
+
+/** Creates a basic SVG path from ordered orthogonal vertices. */
+function createOrthogonalPath(points: Coordinates[]): string {
+  return points.reduce((path, point, index) => `${path}${index === 0 ? 'M' : ' L'} ${point.X} ${point.Y}`, '');
+}
+
+/**
+ * Routes an elbow connector with the fewest valid bends while enforcing outward source
+ * and inward target travel on all four object edges.
+ */
+export const getSmartElbowPath = (
+  start: Coordinates,
+  end: Coordinates,
+  startSide: ConnectionSide,
+  endSide: ConnectionSide,
+  controlPoints: number[] = [],
+  obstacles: RoutingRect[] = [],
+): { path: string, points: Coordinates[], segmentHandles: SegmentHandle[] } => {
+  const sourceDirection = getSideDirection(startSide);
+  const targetDirection = getSideDirection(endSide);
+  const sourceExit = {
+    X: start.X + sourceDirection.X * ELBOW_CLEARANCE,
+    Y: start.Y + sourceDirection.Y * ELBOW_CLEARANCE,
+  };
+  const targetExit = {
+    X: end.X + targetDirection.X * ELBOW_CLEARANCE,
+    Y: end.Y + targetDirection.Y * ELBOW_CLEARANCE,
+  };
+  const corridorXs = new Set<number>([sourceExit.X, targetExit.X, (sourceExit.X + targetExit.X) / 2]);
+  const corridorYs = new Set<number>([sourceExit.Y, targetExit.Y, (sourceExit.Y + targetExit.Y) / 2]);
+
+  obstacles.forEach((rect) => {
+    corridorXs.add(rect.X - ELBOW_CLEARANCE);
+    corridorXs.add(rect.X + rect.WIDTH + ELBOW_CLEARANCE);
+    corridorYs.add(rect.Y - ELBOW_CLEARANCE);
+    corridorYs.add(rect.Y + rect.HEIGHT + ELBOW_CLEARANCE);
+  });
+
+  const candidates: Coordinates[][] = [
+    [start, end],
+    [start, sourceExit, targetExit, end],
+    [start, sourceExit, { X: targetExit.X, Y: sourceExit.Y }, targetExit, end],
+    [start, sourceExit, { X: sourceExit.X, Y: targetExit.Y }, targetExit, end],
+  ];
+
+  corridorXs.forEach((x) => {
+    candidates.push([start, sourceExit, { X: x, Y: sourceExit.Y }, { X: x, Y: targetExit.Y }, targetExit, end]);
+  });
+  corridorYs.forEach((y) => {
+    candidates.push([start, sourceExit, { X: sourceExit.X, Y: y }, { X: targetExit.X, Y: y }, targetExit, end]);
+  });
+
+  const validCandidates = candidates
+    .map(optimizeOrthogonalPoints)
+    .filter((points) => isValidDirectedRoute(points, sourceDirection, targetDirection, obstacles))
+    .sort((left, right) => {
+      const bendDifference = (left.length - 2) - (right.length - 2);
+      const lengthDifference = getOrthogonalRouteLength(left) - getOrthogonalRouteLength(right);
+      return bendDifference
+        || lengthDifference
+        || getOrthogonalRouteBalance(left, start, end) - getOrthogonalRouteBalance(right, start, end);
+    });
+
+  const basePoints = validCandidates[0];
+  if (!basePoints) return getLegacySmartElbowPath(start, end, startSide, endSide, controlPoints);
+
+  const adjustedPoints = applyElbowControlPoints(basePoints, controlPoints);
+  const finalPoints = isValidDirectedRoute(adjustedPoints, sourceDirection, targetDirection, obstacles)
+    ? adjustedPoints
+    : basePoints;
+  return {
+    path: createOrthogonalPath(finalPoints),
+    points: finalPoints,
+    segmentHandles: getElbowSegmentHandles(finalPoints),
+  };
+};
+
 export const getStraightPath = (start: Coordinates, end: Coordinates): string => {
   return `M ${start.X} ${start.Y} L ${end.X} ${end.Y}`;
 };
@@ -697,8 +1085,8 @@ export const getLinkPathInfo = (
   obstacles: NodeData[] = []
 ): { path: string, points: Coordinates[], segmentHandles: SegmentHandle[] } => {
   const facingAnchors = getFacingConnectionAnchors(source, target);
-  const sAnchorRel = link.SOURCE_ANCHOR || facingAnchors.source;
-  const tAnchorRel = link.TARGET_ANCHOR || facingAnchors.target;
+  const sAnchorRel = link.SOURCE_ANCHOR ? normalizeConnectionAnchor(source, link.SOURCE_ANCHOR) : facingAnchors.source;
+  const tAnchorRel = link.TARGET_ANCHOR ? normalizeConnectionAnchor(target, link.TARGET_ANCHOR) : facingAnchors.target;
 
   const start = getAbsoluteAnchor(source, sAnchorRel);
   const end = getAbsoluteAnchor(target, tAnchorRel);
@@ -723,6 +1111,16 @@ export const getLinkPathInfo = (
   const endSide = getAnchorSide(tAnchorRel);
   
   const cps = link.CONTROL_POINTS || [];
+  const routingObstacles = [
+    source,
+    target,
+    ...obstacles.filter((node) => (
+      node.ID !== source.ID
+      && node.ID !== target.ID
+      && !isPointInRect(start.X, start.Y, node)
+      && !isPointInRect(end.X, end.Y, node)
+    )),
+  ];
 
-  return getSmartElbowPath(start, end, startSide, endSide, cps);
+  return getSmartElbowPath(start, end, startSide, endSide, cps, routingObstacles);
 };

@@ -1,0 +1,254 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.processmap.auth.mapper.AuthMapper">
+  <!-- 이메일로 활성 사용자 조회 -->
+  <select id="selectUserByEmail" resultType="com.processmap.auth.domain.AuthRecords$UserRecord">
+    SELECT /* com.processmap.auth.mapper.AuthMapper.selectUserByEmail */
+           PU.USER_ID,
+           PU.USR_UID,
+           U.LOGIN_ID AS EMAIL,
+           U.USR_NM AS USER_NAME,
+           U.PWD AS PASSWORD_HASH,
+           PU.USER_STATUS_CODE,
+           U.PROJECT_ID AS DEFAULT_PROJECT_ID
+      FROM USR U
+      JOIN PRCM_USER PU
+        ON PU.USR_UID = U.USR_UID
+     WHERE 1 = 1
+       AND U.LOGIN_ID = #{email}
+       AND U.PWD IS NOT NULL
+       AND TRIM(U.PWD) &lt;&gt; ''
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </select>
+
+  <!-- 사용자 식별자로 활성 사용자 조회 -->
+  <select id="selectUsrAccountByEmail" resultType="com.processmap.auth.domain.AuthRecords$UsrAccountRecord">
+    SELECT /* com.processmap.auth.mapper.AuthMapper.selectUsrAccountByEmail */
+           U.USR_UID,
+           U.LOGIN_ID AS EMAIL,
+           U.USR_NM AS USER_NAME,
+           U.PWD AS PASSWORD_HASH,
+           U.PROJECT_ID AS DEFAULT_PROJECT_ID,
+           PU.USER_ID,
+           PU.USER_STATUS_CODE
+      FROM USR U
+      LEFT JOIN PRCM_USER PU
+        ON PU.USR_UID = U.USR_UID
+     WHERE 1 = 1
+       AND U.LOGIN_ID = #{email}
+   ORDER BY CASE
+                WHEN PU.USER_STATUS_CODE = 'ACTIVE' THEN 0
+                WHEN PU.USER_ID IS NOT NULL THEN 1
+                ELSE 2
+            END,
+            CASE WHEN U.PROJECT_ID IS NOT NULL THEN 0 ELSE 1 END,
+            U.LAST_UPD_DT DESC,
+            U.USR_UID
+     LIMIT 1
+  </select>
+
+  <!-- 내부 사용자 식별자로 활성 USR 계정 조회 -->
+  <select id="selectUserById" resultType="com.processmap.auth.domain.AuthRecords$UserRecord">
+    SELECT /* com.processmap.auth.mapper.AuthMapper.selectUserById */
+           PU.USER_ID,
+           PU.USR_UID,
+           U.LOGIN_ID AS EMAIL,
+           U.USR_NM AS USER_NAME,
+           U.PWD AS PASSWORD_HASH,
+           PU.USER_STATUS_CODE,
+           U.PROJECT_ID AS DEFAULT_PROJECT_ID
+      FROM PRCM_USER PU
+      JOIN USR U
+        ON U.USR_UID = PU.USR_UID
+     WHERE 1 = 1
+       AND PU.USER_ID = #{userId}
+       AND U.PWD IS NOT NULL
+       AND TRIM(U.PWD) &lt;&gt; ''
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </select>
+
+  <!-- 이메일 사용자 등록 -->
+  <insert id="insertUsrAccount">
+    INSERT /* com.processmap.auth.mapper.AuthMapper.insertUsrAccount */
+      INTO USR (
+           USR_UID, COMPANY_ID, USR_NM, LOGIN_ID, PWD,
+           FRST_INS_DT, FRST_INS_USR_UID, LAST_UPD_DT, LAST_UPD_USR_UID
+      ) VALUES (
+           #{usrUid}, 'DEFAULT', #{userName}, #{email}, #{passwordHash},
+           UTC_TIMESTAMP(), #{usrUid}, UTC_TIMESTAMP(), #{usrUid}
+      )
+  </insert>
+
+  <!-- 사용자 프로필과 선택적 패스워드 수정 -->
+  <update id="activateUsrAccount">
+    UPDATE /* com.processmap.auth.mapper.AuthMapper.activateUsrAccount */
+           USR U
+       SET U.USR_NM = #{userName},
+           U.PWD = #{passwordHash},
+           U.LAST_UPD_DT = UTC_TIMESTAMP(),
+           U.LAST_UPD_USR_UID = #{usrUid}
+     WHERE 1 = 1
+       AND U.USR_UID = #{usrUid}
+       AND (U.PWD IS NULL OR TRIM(U.PWD) = '')
+  </update>
+
+  <!-- 인증 세션 등록 -->
+  <update id="linkInternalUserByEmail">
+    UPDATE /* com.processmap.auth.mapper.AuthMapper.linkInternalUserByEmail */
+           PRCM_USER PU
+       SET PU.USR_UID = #{usrUid},
+           PU.USER_NAME = #{userName},
+           PU.PASSWORD_HASH = #{passwordHash},
+           PU.USER_STATUS_CODE = 'ACTIVE',
+           PU.UPDATED_AT = UTC_TIMESTAMP()
+     WHERE 1 = 1
+       AND PU.EMAIL = #{email}
+       AND PU.USR_UID IS NULL
+  </update>
+
+  <!-- 검증된 USR 계정의 ProcessMap 내부 연결 생성 또는 활성화 -->
+  <insert id="insertInternalUser">
+    INSERT /* com.processmap.auth.mapper.AuthMapper.insertInternalUser */
+      INTO PRCM_USER (
+           USR_UID, EMAIL, USER_NAME, PASSWORD_HASH, USER_STATUS_CODE, CREATED_AT, UPDATED_AT
+      ) VALUES (
+           #{usrUid}, #{email}, #{userName}, #{passwordHash}, 'ACTIVE', UTC_TIMESTAMP(), UTC_TIMESTAMP()
+      )
+      ON DUPLICATE KEY UPDATE
+           USR_UID = COALESCE(USR_UID, VALUES(USR_UID)),
+           USER_NAME = VALUES(USER_NAME),
+           PASSWORD_HASH = VALUES(PASSWORD_HASH),
+           USER_STATUS_CODE = 'ACTIVE',
+           UPDATED_AT = UTC_TIMESTAMP()
+  </insert>
+
+  <update id="updateUsrAccount">
+    UPDATE /* com.processmap.auth.mapper.AuthMapper.updateUsrAccount */
+           USR U
+      JOIN PRCM_USER PU
+        ON PU.USR_UID = U.USR_UID
+       SET U.USR_NM = #{userName},
+           U.PWD = COALESCE(#{passwordHash}, U.PWD),
+           U.LAST_UPD_DT = UTC_TIMESTAMP(),
+           U.LAST_UPD_USR_UID = U.USR_UID
+     WHERE 1 = 1
+       AND PU.USER_ID = #{userId}
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </update>
+
+  <update id="updateInternalUserProfile">
+    UPDATE /* com.processmap.auth.mapper.AuthMapper.updateInternalUserProfile */
+           PRCM_USER PU
+       SET PU.USER_NAME = #{userName},
+           PU.PASSWORD_HASH = COALESCE(#{passwordHash}, PU.PASSWORD_HASH),
+           PU.UPDATED_AT = UTC_TIMESTAMP()
+     WHERE 1 = 1
+       AND PU.USER_ID = #{userId}
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </update>
+
+  <insert id="insertAuthSession">
+    INSERT /* com.processmap.auth.mapper.AuthMapper.insertAuthSession */
+      INTO PRCM_AUTH_SESSION (
+           USER_ID, SESSION_FAMILY_ID, ACCESS_TOKEN_JTI, ACCESS_TOKEN_EXPIRES_AT,
+           REFRESH_EXPIRES_AT, CLIENT_INSTANCE_ID, USER_AGENT, CREATED_AT, LAST_USED_AT
+      ) VALUES (
+           #{userId}, #{sessionFamilyId}, #{accessTokenJti}, #{accessExpiresAt},
+           #{refreshExpiresAt}, #{clientInstanceId}, #{userAgent}, UTC_TIMESTAMP(), UTC_TIMESTAMP()
+      )
+  </insert>
+
+  <!-- 세션 패밀리로 생성된 인증 세션 식별자 조회 -->
+  <select id="selectAuthSessionIdByFamily" resultType="long">
+    SELECT /* com.processmap.auth.mapper.AuthMapper.selectAuthSessionIdByFamily */
+           PAS.AUTH_SESSION_ID
+      FROM PRCM_AUTH_SESSION PAS
+     WHERE 1 = 1
+       AND PAS.SESSION_FAMILY_ID = #{sessionFamilyId}
+  </select>
+
+  <!-- WebSocket 메시지 전송 시 사용자 인증 세션 활성 상태 확인 -->
+  <select id="countActiveAuthSession" resultType="int">
+    SELECT /* com.processmap.auth.mapper.AuthMapper.countActiveAuthSession */
+           COUNT(*)
+      FROM PRCM_AUTH_SESSION PAS
+      JOIN PRCM_USER PU
+        ON PU.USER_ID = PAS.USER_ID
+     WHERE 1 = 1
+       AND PAS.AUTH_SESSION_ID = #{authSessionId}
+       AND PAS.USER_ID = #{userId}
+       AND PAS.REVOKED_AT IS NULL
+       AND PAS.REFRESH_EXPIRES_AT &gt; #{now}
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
+  </select>
+
+  <!-- Refresh 성공 후 인증 세션의 최신 Access Token 감사 메타데이터 수정 -->
+  <update id="updateAuthSessionAccess">
+    UPDATE /* com.processmap.auth.mapper.AuthMapper.updateAuthSessionAccess */
+           PRCM_AUTH_SESSION PAS
+       SET PAS.ACCESS_TOKEN_JTI = #{accessTokenJti},
+           PAS.ACCESS_TOKEN_EXPIRES_AT = #{accessExpiresAt},
+           PAS.LAST_USED_AT = #{lastUsedAt}
+     WHERE 1 = 1
+       AND PAS.AUTH_SESSION_ID = #{authSessionId}
+       AND PAS.REVOKED_AT IS NULL
+  </update>
+
+  <!-- 회전 가능한 Refresh Token 등록 -->
+  <insert id="insertRefreshToken">
+    INSERT /* com.processmap.auth.mapper.AuthMapper.insertRefreshToken */
+      INTO PRCM_REFRESH_TOKEN (
+           AUTH_SESSION_ID, PARENT_REFRESH_TOKEN_ID, TOKEN_HASH, TOKEN_JTI,
+           ROTATION_NO, ISSUED_AT, EXPIRES_AT
+      ) VALUES (
+           #{authSessionId}, #{parentRefreshTokenId}, #{tokenHash}, #{tokenJti},
+           #{rotationNo}, UTC_TIMESTAMP(), #{expiresAt}
+      )
+  </insert>
+
+  <!-- Refresh Token 해시로 세션과 사용자 조회 -->
+  <select id="selectRefreshGrantByHash" resultType="com.processmap.auth.domain.AuthRecords$RefreshGrant">
+    SELECT /* com.processmap.auth.mapper.AuthMapper.selectRefreshGrantByHash */
+           PRT.REFRESH_TOKEN_ID,
+           PRT.AUTH_SESSION_ID,
+           PAS.USER_ID,
+           U.LOGIN_ID AS EMAIL,
+           U.USR_NM AS USER_NAME,
+           PRT.EXPIRES_AT,
+           PRT.USED_AT,
+           COALESCE(PRT.REVOKED_AT, PAS.REVOKED_AT) AS REVOKED_AT,
+           PRT.ROTATION_NO,
+           PAS.REFRESH_EXPIRES_AT AS SESSION_REFRESH_EXPIRES_AT
+      FROM PRCM_REFRESH_TOKEN PRT
+      JOIN PRCM_AUTH_SESSION PAS
+        ON PAS.AUTH_SESSION_ID = PRT.AUTH_SESSION_ID
+      JOIN PRCM_USER PU
+        ON PU.USER_ID = PAS.USER_ID
+      JOIN USR U
+        ON U.USR_UID = PU.USR_UID
+     WHERE 1 = 1
+       AND PRT.TOKEN_HASH = #{tokenHash}
+  </select>
+
+  <!-- Refresh Token을 사용 완료 처리 -->
+  <update id="markRefreshTokenUsed">
+    UPDATE /* com.processmap.auth.mapper.AuthMapper.markRefreshTokenUsed */
+           PRCM_REFRESH_TOKEN PRT
+       SET PRT.USED_AT = #{usedAt}
+     WHERE 1 = 1
+       AND PRT.REFRESH_TOKEN_ID = #{refreshTokenId}
+       AND PRT.USED_AT IS NULL
+       AND PRT.REVOKED_AT IS NULL
+  </update>
+
+  <!-- 인증 세션 전체 폐기 -->
+  <update id="revokeSession">
+    UPDATE /* com.processmap.auth.mapper.AuthMapper.revokeSession */
+           PRCM_AUTH_SESSION PAS
+       SET PAS.REVOKED_AT = #{revokedAt},
+           PAS.REVOKE_REASON_CODE = #{reasonCode}
+     WHERE 1 = 1
+       AND PAS.AUTH_SESSION_ID = #{authSessionId}
+       AND PAS.REVOKED_AT IS NULL
+  </update>
+</mapper>

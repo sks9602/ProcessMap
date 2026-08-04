@@ -1,6 +1,15 @@
 
 import { LinkType, LineStyle, ArrowShape, NodeType } from './types';
 import { DEFAULT_PAPER_SIZE } from './paperSizes';
+import { DEFAULT_MAP_NAME_STYLE } from './utils/mapNameStyle';
+
+export const DEFAULT_PROJECT_INFO = {
+  id: 'process-map-studio-default',
+  name: 'Process Map Studio',
+  customer: 'ProcessMap',
+  startDate: '2026-01-01',
+  endDate: '2026-12-31',
+};
 
 export const DEFAULT_NODE_SIZE = {
   [NodeType.UNIT_PROCESS]: { WIDTH: 140, HEIGHT: 50 },
@@ -46,5 +55,6 @@ export const MOCK_INITIAL_DATA = {
   ],
   PHASES: [],
   PHASE_HEIGHT: DEFAULT_PHASE_HEIGHT,
-  PAPER_SIZE: DEFAULT_PAPER_SIZE
+  PAPER_SIZE: DEFAULT_PAPER_SIZE,
+  MAP_NAME_STYLE: { ...DEFAULT_MAP_NAME_STYLE },
 };

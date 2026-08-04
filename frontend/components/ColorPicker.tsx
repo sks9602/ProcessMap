@@ -4,9 +4,10 @@ interface ColorPickerProps {
     label?: string;
     color: string;
     onChange: (color: string) => void;
+    inputPlaceholder?: string;
 }
 
-export const ColorPicker: React.FC<ColorPickerProps> = ({ label, color, onChange }) => {
+export const ColorPicker: React.FC<ColorPickerProps> = ({ label, color, onChange, inputPlaceholder = '#RRGGBB' }) => {
     const [textValue, setTextValue] = useState(color);
 
     useEffect(() => {
@@ -41,6 +42,7 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ label, color, onChange
             <div className="flex items-center space-x-1 border border-gray-300 rounded p-1 bg-white">
                 <input 
                     type="color" 
+                    aria-label={label ? `${label} picker` : 'Color picker'}
                     value={color.length === 7 ? color : '#000000'} 
                     onChange={e => {
                         const val = e.target.value;
@@ -51,11 +53,12 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({ label, color, onChange
                 />
                 <input 
                     type="text" 
+                    aria-label={label ? `${label} hex` : 'Color hex'}
                     value={textValue} 
                     onChange={handleTextChange} 
                     onBlur={handleBlur}
                     className="flex-1 min-w-0 text-xs border-none outline-none uppercase font-mono h-6 text-gray-700 bg-transparent"
-                    placeholder="#RRGGBB"
+                    placeholder={inputPlaceholder}
                     maxLength={7}
                 />
             </div>

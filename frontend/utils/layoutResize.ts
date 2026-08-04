@@ -6,6 +6,23 @@ export interface BoundedSegment {
   minimum: number;
 }
 
+/** Divides an available paper dimension equally across every segment. */
+export function distributeSegmentsEvenly(segments: BoundedSegment[], availableSize: number): Map<string, number> {
+  if (segments.length === 0) return new Map();
+
+  const sharedSize = Math.max(
+    Math.max(...segments.map(segment => segment.minimum)),
+    availableSize / segments.length,
+  );
+  return new Map(segments.map(segment => [segment.id, sharedSize]));
+}
+
+/** Detects whether segment sizes already fill the available paper dimension. */
+export function segmentsFillAvailableSize(segments: BoundedSegment[], availableSize: number): boolean {
+  const totalSize = segments.reduce((sum, segment) => sum + segment.size, 0);
+  return Math.abs(totalSize - availableSize) < 0.5;
+}
+
 /** Restricts a numeric value to an inclusive range. */
 function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(Math.max(value, minimum), maximum);

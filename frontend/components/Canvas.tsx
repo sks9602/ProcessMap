@@ -1,15 +1,20 @@
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { 
-  NodeData, LinkData, Role, NodeType, ContextMenuState, ToolMode, Coordinates, LineStyle, ResizeHandle, LinkType, Phase, PaperSize 
+  NodeData, LinkData, Role, NodeType, ContextMenuState, ToolMode, Coordinates, LineStyle, ResizeHandle, LinkType, Phase, PaperSize, MapNameStyle
 } from '../types';
-import { getLinkPathInfo, isPointInRect, isPointOnRectBorder, getNearestPerimeterPoint, getAbsoluteAnchor, generatePathWithJumps, SegmentHandle } from '../utils/geometry';
-import { ChevronRight, Home, HelpCircle, GripHorizontal } from 'lucide-react';
+import { getLinkPathInfo, isPointInRect, isPointOnRectBorder, getNearestPerimeterPoint, getAbsoluteAnchor, generatePathWithJumps, SegmentHandle, getConnectionAnchorCandidates, snapNodeMoveToStraightLinks, UNIT_PROCESS_HEADER_HEIGHT } from '../utils/geometry';
+import { ChevronRight, Home, HelpCircle, GripHorizontal, Minus, Plus, RefreshCw } from 'lucide-react';
 import { DEFAULT_PHASE_HEIGHT } from '../constants';
 import { getPaperDimensions, PAPER_SIZES } from '../paperSizes';
+import { isRichTextEmpty, sanitizeRichText } from '../utils/richText';
+import { getSafeNodeUrl } from '../utils/safeUrl';
+import { getMapNameContentOffset, getMapNameStyle, getSnappedMapNameX } from '../utils/mapNameStyle';
+import { resizeRectFromHandle } from '../utils/resize';
 
 interface CanvasProps {
   mapName: string;
+  mapNameStyle?: MapNameStyle;
   nodes: NodeData[];
   links: LinkData[];
   roles: Role[];
@@ -24,13 +29,14 @@ interface CanvasProps {
   selectedLinkIds: Set<string>;
   
   onNodesMove: (updates: { id: string, x: number, y: number }[]) => void;
+  onCopyNodesForDrag?: (nodeIds: string[], deltaX: number, deltaY: number) => { id: string, x: number, y: number }[];
   onNodeResize: (id: string, x: number, y: number, width: number, height: number) => void;
   onRoleResize: (id: string, newHeight: number) => void;
   onRoleReorder: (draggedRoleId: string, targetRoleId: string) => void;
   onPhaseResize: (id: string, newWidth: number) => void;
   onPhaseHeightChange: (newHeight: number) => void;
   onPaperSizeChange: (paperSize: PaperSize) => void;
-  onAddLink: (sourceId: string, targetId: string) => void;
+  onAddLink: (sourceId: string, targetId: string, sourceAnchor?: Coordinates, targetAnchor?: Coordinates) => void;
   onUpdateNode: (id: string, updates: Partial<NodeData>) => void; 
   onUpdateLink: (id: string, updates: Partial<LinkData>) => void;
   onSelectionChange: (nodeIds: string[], linkIds: string[]) => void;
@@ -41,12 +47,21 @@ interface CanvasProps {
   
   onDropNode?: (nodeData: NodeData, x: number, y: number) => void;
   showPhaseSeparators?: boolean;
+  readOnly?: boolean;
+  needsRefresh?: boolean;
+  refreshing?: boolean;
+  onRefresh?: () => void;
+  onMapNameStyleChange?: (updates: Partial<MapNameStyle>) => void;
+  canDragMapName?: boolean;
 }
 
 const CM_PIXELS = 37.8;
 const RULER_SIZE = 16;
 const DEFAULT_HEADER_W = 100;
 const DEFAULT_HEADER_H = 24;
+const MIN_ZOOM_PERCENT = 50;
+const MAX_ZOOM_PERCENT = 200;
+const ZOOM_STEP_PERCENT = 5;
 
 /** Converts the persisted line pattern into an SVG dash array shared by objects and connectors. */
 function getStrokeDashArray(style?: LineStyle): string | undefined {
@@ -83,8 +98,27 @@ const FLEX_CENTER_STYLE: React.CSSProperties = {
     boxSizing: 'border-box', // Ensure padding is handled correctly in sizing
 };
 
+interface RichTextLabelProps {
+  value: string;
+  style: React.CSSProperties;
+  testId: string;
+}
+
+/** Renders a sanitized object name while preserving rich formatting and user-entered line breaks. */
+function RichTextLabel({ value, style, testId }: RichTextLabelProps) {
+  return (
+    <div
+      data-testid={testId}
+      className="max-w-full [&_div]:m-0 [&_li]:m-0 [&_ol]:m-0 [&_ol]:list-decimal [&_ol]:pl-4 [&_p]:m-0 [&_ul]:m-0 [&_ul]:list-disc [&_ul]:pl-4"
+      style={{ ...style, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+      dangerouslySetInnerHTML={{ __html: sanitizeRichText(value) }}
+    />
+  );
+}
+
 export const Canvas: React.FC<CanvasProps> = ({
   mapName,
+  mapNameStyle,
   nodes,
   links,
   roles,
@@ -98,6 +132,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   selectedNodeIds,
   selectedLinkIds,
   onNodesMove,
+  onCopyNodesForDrag,
   onNodeResize,
   onRoleResize,
   onRoleReorder,
@@ -113,18 +148,33 @@ export const Canvas: React.FC<CanvasProps> = ({
   onBackgroundClick,
   onDoubleClickHandler,
   onDropNode,
-  showPhaseSeparators
+  showPhaseSeparators,
+  readOnly = false,
+  needsRefresh = false,
+  refreshing = false,
+  onRefresh,
+  onMapNameStyleChange = () => undefined,
+  canDragMapName = false,
 }) => {
   const paper = getPaperDimensions(paperSize);
+  const effectiveMapNameStyle = getMapNameStyle(mapNameStyle);
+  const mapNameContentOffset = getMapNameContentOffset(effectiveMapNameStyle);
   const canvasWidth = paper.width;
   const canvasHeight = paper.height;
+  const [zoomPercent, setZoomPercent] = useState(100);
+  const zoomScale = zoomPercent / 100;
+  const renderedCanvasWidth = canvasWidth * zoomScale;
+  const renderedCanvasHeight = canvasHeight * zoomScale;
   const svgRef = useRef<SVGSVGElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const hRulerRef = useRef<HTMLDivElement>(null);
   const vRulerRef = useRef<HTMLDivElement>(null);
   
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredLinkId, setHoveredLinkId] = useState<string | null>(null);
+  const [isMapNameSelected, setIsMapNameSelected] = useState(false);
   const [dragState, setDragState] = useState<{
-    type: 'NODE' | 'ROLE_BORDER' | 'ROLE_HEADER' | 'PHASE_BORDER' | 'PHASE_HEIGHT' | 'SELECTION_BOX' | 'CONNECTING' | 'LINK_ANCHOR' | 'LINK_SEGMENT' | 'RESIZE' | 'DIVISION_HEADER' | 'DIVISION_HEADER_RESIZE' | null;
+    type: 'NODE' | 'NODE_COPY_PENDING' | 'MAP_NAME' | 'MAP_NAME_RESIZE' | 'ROLE_BORDER' | 'ROLE_HEADER' | 'PHASE_BORDER' | 'PHASE_HEIGHT' | 'SELECTION_BOX' | 'CONNECTING' | 'LINK_ANCHOR' | 'LINK_SEGMENT' | 'RESIZE' | 'DIVISION_HEADER' | 'DIVISION_HEADER_RESIZE' | null;
     targetId?: string; 
     handleType?: string; 
     startX: number;
@@ -155,13 +205,24 @@ export const Canvas: React.FC<CanvasProps> = ({
     });
   }, [nodes, currentViewId, hideProcessIds]);
 
-  const visibleLinks = links.filter(l => l.PARENT_ID === currentViewId);
+  const visibleLinks = useMemo(() => links.filter(l => l.PARENT_ID === currentViewId), [currentViewId, links]);
 
   const divisionNodes = visibleNodes.filter(n => n.TYPE === NodeType.GROUP_DIVISION);
   const standardNodes = visibleNodes.filter(n => n.TYPE !== NodeType.GROUP_DIVISION);
 
+  /** Returns the topmost connectable object under a diagram coordinate. */
+  const getConnectableNodeAtPoint = (x: number, y: number): NodeData | undefined => {
+    const standardNode = [...standardNodes].reverse().find(node =>
+      isPointInRect(x, y, { X: node.X, Y: node.Y, WIDTH: node.WIDTH, HEIGHT: node.HEIGHT }),
+    );
+    if (standardNode) return standardNode;
+
+    return [...divisionNodes].reverse().find(node =>
+      isPointOnRectBorder(x, y, { X: node.X, Y: node.Y, WIDTH: node.WIDTH, HEIGHT: node.HEIGHT }, 20),
+    );
+  };
   const currentPhaseHeight = phases.length > 0 ? (phaseHeight || DEFAULT_PHASE_HEIGHT) : 0;
-  const roleOffsetY = currentPhaseHeight;
+  const roleOffsetY = mapNameContentOffset + currentPhaseHeight;
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const target = e.currentTarget;
@@ -259,9 +320,47 @@ export const Canvas: React.FC<CanvasProps> = ({
           }
       });
       return layouts;
-  }, [visibleLinks, visibleNodes, nodes]); 
+  }, [visibleLinks, visibleNodes]);
+
+  /** Computes ordered bridge paths once per visible geometry change, not per interaction render. */
+  const renderedLinkPaths = React.useMemo(() => {
+      const rendered: Record<string, string> = {};
+      const earlierBasicPaths: string[] = [];
+      visibleLinks.forEach(link => {
+          const layout = linkLayouts[link.ID];
+          if (!layout) return;
+          rendered[link.ID] = generatePathWithJumps(layout.points, earlierBasicPaths) || layout.path;
+          earlierBasicPaths.push(layout.path);
+      });
+      return rendered;
+  }, [linkLayouts, visibleLinks]);
+
+  const connectionGuideNodeIds = new Set<string>();
+  if (dragState.type === 'CONNECTING' && dragState.targetId) {
+    connectionGuideNodeIds.add(dragState.targetId);
+    if (hoveredNodeId && hoveredNodeId !== dragState.targetId) connectionGuideNodeIds.add(hoveredNodeId);
+  }
+  if (dragState.type === 'LINK_ANCHOR' && dragState.targetId) {
+    const draggedLink = visibleLinks.find(link => link.ID === dragState.targetId);
+    if (draggedLink) {
+      connectionGuideNodeIds.add(draggedLink.SOURCE_ID);
+      connectionGuideNodeIds.add(draggedLink.TARGET_ID);
+    }
+  }
+
+  const highlightedEndpointIds = new Set<string>();
+  const hoveredLink = visibleLinks.find(link => link.ID === hoveredLinkId);
+  if (hoveredLink) {
+    highlightedEndpointIds.add(hoveredLink.SOURCE_ID);
+    highlightedEndpointIds.add(hoveredLink.TARGET_ID);
+  }
+  if (hoveredNodeId && visibleLinks.some(link => link.SOURCE_ID === hoveredNodeId || link.TARGET_ID === hoveredNodeId)) {
+    highlightedEndpointIds.add(hoveredNodeId);
+  }
 
   const handleMouseDown = (e: React.MouseEvent) => {
+    setIsMapNameSelected(false);
+    if (readOnly) return;
     if (e.button !== 0) return; 
     const svgP = getSVGPoint(e);
     
@@ -274,7 +373,7 @@ export const Canvas: React.FC<CanvasProps> = ({
     cumulativePhaseX = phaseStartX;
 
     if (phases.length > 0) {
-        if (Math.abs(svgP.y - currentPhaseHeight) < 6 && svgP.x > phaseStartX) {
+        if (Math.abs(svgP.y - roleOffsetY) < 6 && svgP.x > phaseStartX) {
              setDragState({
                 type: 'PHASE_HEIGHT',
                 startX: svgP.x,
@@ -287,7 +386,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     for(const phase of phases) {
         const handleX = cumulativePhaseX + phase.WIDTH;
-        if (Math.abs(svgP.x - handleX) < 6 && svgP.y < currentPhaseHeight) {
+        if (Math.abs(svgP.x - handleX) < 6 && svgP.y >= mapNameContentOffset && svgP.y < roleOffsetY) {
             setDragState({
                 type: 'PHASE_BORDER',
                 targetId: phase.ID,
@@ -425,18 +524,24 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     if (clickedNode) {
       if (toolMode.startsWith('CONNECT')) {
+        const sourceAnchor = getNearestPerimeterPoint(clickedNode, svgP.x, svgP.y, !hideProcessIds);
+        const sourcePosition = getAbsoluteAnchor(clickedNode, sourceAnchor);
         setDragState({
           type: 'CONNECTING',
           targetId: clickedNode.ID,
-          startX: svgP.x,
-          startY: svgP.y,
+          startX: sourcePosition.X,
+          startY: sourcePosition.Y,
           currentX: svgP.x,
-          currentY: svgP.y
+          currentY: svgP.y,
+          initialData: { sourceAnchor }
         });
       } else {
         const alreadySelected = selectedNodeIds.has(clickedNode.ID);
         let newSelection = new Set(selectedNodeIds);
-        if (e.ctrlKey) {
+        const isCopyGesturePending = alreadySelected && e.ctrlKey;
+        if (isCopyGesturePending) {
+            newSelection = new Set(selectedNodeIds);
+        } else if (e.ctrlKey) {
             if (alreadySelected) newSelection.delete(clickedNode.ID);
             else newSelection.add(clickedNode.ID);
         } else {
@@ -445,11 +550,12 @@ export const Canvas: React.FC<CanvasProps> = ({
         onSelectionChange(Array.from(newSelection), []);
         if (newSelection.has(clickedNode.ID)) {
             setDragState({
-            type: 'NODE',
+            type: isCopyGesturePending ? 'NODE_COPY_PENDING' : 'NODE',
             targetId: clickedNode.ID, 
             startX: svgP.x,
             startY: svgP.y,
             initialData: { 
+                toggleOffOnClick: isCopyGesturePending,
                 nodes: Array.from(newSelection).map(id => {
                     // CRITICAL: Use `nodes` (source of truth) instead of `visibleNodes` for initial position.
                     // This prevents double-offsetting when `visibleNodes` has visual transforms (like Y-shift for hidden IDs).
@@ -493,17 +599,61 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
+    if (readOnly) return;
     if (!dragState.type) return;
     const svgP = getSVGPoint(e);
     const dx = svgP.x - dragState.startX;
     const dy = svgP.y - dragState.startY;
 
-    if (dragState.type === 'NODE' && dragState.initialData) {
-      const updates = dragState.initialData.nodes.map((item: any) => ({
+    if (dragState.type === 'MAP_NAME' && dragState.initialData) {
+      onMapNameStyleChange({
+        X: getSnappedMapNameX(
+          dragState.initialData.x + dx,
+          effectiveMapNameStyle.WIDTH,
+          canvasWidth,
+        ),
+      });
+    } else if (dragState.type === 'MAP_NAME_RESIZE' && dragState.initialData && dragState.handleType) {
+      const resized = resizeRectFromHandle(
+        dragState.initialData,
+        dragState.handleType as ResizeHandle,
+        dx,
+        dy,
+        80,
+        20,
+        e.ctrlKey,
+      );
+      onMapNameStyleChange({
+        X: resized.x,
+        Y: resized.y,
+        WIDTH: resized.width,
+        HEIGHT: resized.height,
+      });
+    } else if (dragState.type === 'NODE_COPY_PENDING' && dragState.initialData) {
+      if (Math.hypot(dx, dy) < 3) return;
+      const copiedNodes = onCopyNodesForDrag?.(
+        dragState.initialData.nodes.map((item: { id: string }) => item.id),
+        dx,
+        dy,
+      ) ?? [];
+      if (copiedNodes.length > 0) {
+        setDragState({
+          type: 'NODE',
+          targetId: copiedNodes[0].id,
+          startX: svgP.x,
+          startY: svgP.y,
+          initialData: { nodes: copiedNodes },
+        });
+      } else {
+        setDragState(previous => ({ ...previous, type: 'NODE' }));
+      }
+    } else if (dragState.type === 'NODE' && dragState.initialData) {
+      const rawUpdates = dragState.initialData.nodes.map((item: any) => ({
           id: item.id,
           x: item.x + dx,
           y: item.y + dy
       }));
+      const updates = snapNodeMoveToStraightLinks(nodes, visibleLinks, rawUpdates);
       onNodesMove(updates);
     } else if (dragState.type === 'DIVISION_HEADER' && dragState.targetId) {
         const { headerX, headerY } = dragState.initialData;
@@ -512,19 +662,23 @@ export const Canvas: React.FC<CanvasProps> = ({
         onUpdateNode(dragState.targetId, { HEADER_X: newHeaderX, HEADER_Y: newHeaderY });
     } else if (dragState.type === 'DIVISION_HEADER_RESIZE' && dragState.targetId) {
         const { x, y, width, height } = dragState.initialData;
-        let nx = x, ny = y, nw = width, nh = height;
-        const h = dragState.handleType;
-        
-        if (h?.includes('e')) nw = Math.max(20, width + dx);
-        if (h?.includes('s')) nh = Math.max(20, height + dy);
-        if (h?.includes('w')) { nx = x + dx; nw = Math.max(20, width - dx); }
-        if (h?.includes('n')) { ny = y + dy; nh = Math.max(20, height - dy); }
-        
-        onUpdateNode(dragState.targetId, { HEADER_X: nx, HEADER_Y: ny, HEADER_WIDTH: nw, HEADER_HEIGHT: nh });
+        const resized = resizeRectFromHandle(
+          { x, y, width, height },
+          dragState.handleType as ResizeHandle,
+          dx,
+          dy,
+          20,
+          20,
+          e.ctrlKey,
+        );
+        onUpdateNode(dragState.targetId, {
+          HEADER_X: resized.x,
+          HEADER_Y: resized.y,
+          HEADER_WIDTH: resized.width,
+          HEADER_HEIGHT: resized.height,
+        });
     } else if (dragState.type === 'RESIZE' && dragState.targetId) {
         const { x, y, width, height } = dragState.initialData;
-        let nx = x, ny = y, nw = width, nh = height;
-        const h = dragState.handleType;
 
         // Determine min width and height based on node type
         const resizingNode = visibleNodes.find(n => n.ID === dragState.targetId);
@@ -532,33 +686,16 @@ export const Canvas: React.FC<CanvasProps> = ({
         
         const minWidth = resizingNode?.TYPE === NodeType.UNIT_PROCESS ? 40 : 20;
         const minHeight = isUnitProcessWithId ? 40 : 20;
-
-        if (h?.includes('e')) nw = Math.max(minWidth, width + dx);
-        if (h?.includes('s')) nh = Math.max(minHeight, height + dy);
-        
-        if (h?.includes('w')) { 
-            const rawWidth = width - dx;
-            if (rawWidth < minWidth) {
-                nw = minWidth;
-                nx = x + (width - minWidth);
-            } else {
-                nw = rawWidth;
-                nx = x + dx;
-            }
-        }
-        
-        if (h?.includes('n')) { 
-            const rawHeight = height - dy;
-            if (rawHeight < minHeight) {
-                nh = minHeight;
-                ny = y + (height - minHeight);
-            } else {
-                nh = rawHeight;
-                ny = y + dy;
-            }
-        }
-
-        onNodeResize(dragState.targetId, nx, ny, nw, nh);
+        const resized = resizeRectFromHandle(
+          { x, y, width, height },
+          dragState.handleType as ResizeHandle,
+          dx,
+          dy,
+          minWidth,
+          minHeight,
+          e.ctrlKey,
+        );
+        onNodeResize(dragState.targetId, resized.x, resized.y, resized.width, resized.height);
     } else if (dragState.type === 'ROLE_BORDER' && dragState.targetId) {
       const newHeight = Math.max(50, dragState.initialData.height + dy);
       onRoleResize(dragState.targetId, newHeight);
@@ -576,7 +713,7 @@ export const Canvas: React.FC<CanvasProps> = ({
            const nodeId = dragState.handleType === 'source' ? link.SOURCE_ID : link.TARGET_ID;
            const node = visibleNodes.find(n => n.ID === nodeId);
            if (node) {
-               const relativePos = getNearestPerimeterPoint(node, svgP.x, svgP.y);
+               const relativePos = getNearestPerimeterPoint(node, svgP.x, svgP.y, !hideProcessIds);
                const updates = dragState.handleType === 'source' ? { SOURCE_ANCHOR: relativePos } : { TARGET_ANCHOR: relativePos };
                onUpdateLink(link.ID, updates);
            }
@@ -629,19 +766,15 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handleMouseUp = (e: React.MouseEvent) => {
+    if (readOnly) return;
     const svgP = getSVGPoint(e);
 
     if (dragState.type === 'CONNECTING') {
-        const allConnectableNodes = [...standardNodes, ...divisionNodes];
-        const targetNode = allConnectableNodes.find(n => {
-           if (n.TYPE === NodeType.GROUP_DIVISION) {
-               return isPointOnRectBorder(svgP.x, svgP.y, { X: n.X, Y: n.Y, WIDTH: n.WIDTH, HEIGHT: n.HEIGHT }, 20);
-           }
-           return isPointInRect(svgP.x, svgP.y, { X: n.X, Y: n.Y, WIDTH: n.WIDTH, HEIGHT: n.HEIGHT });
-        });
+        const targetNode = getConnectableNodeAtPoint(svgP.x, svgP.y);
 
         if (targetNode && targetNode.ID !== dragState.targetId) {
-          onAddLink(dragState.targetId!, targetNode.ID);
+          const targetAnchor = getNearestPerimeterPoint(targetNode, svgP.x, svgP.y, !hideProcessIds);
+          onAddLink(dragState.targetId!, targetNode.ID, dragState.initialData?.sourceAnchor, targetAnchor);
         }
     } else if (dragState.type === 'SELECTION_BOX') {
         const x = Math.min(dragState.startX, dragState.currentX || 0);
@@ -658,6 +791,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         if (!e.ctrlKey) newSelection.clear();
         containedNodes.forEach(n => newSelection.add(n.ID));
         onSelectionChange(Array.from(newSelection), []);
+    } else if (dragState.type === 'NODE_COPY_PENDING' && dragState.targetId && dragState.initialData?.toggleOffOnClick) {
+        const newSelection = new Set(selectedNodeIds);
+        newSelection.delete(dragState.targetId);
+        onSelectionChange(Array.from(newSelection), []);
     } else if (dragState.type === 'ROLE_HEADER' && dragState.targetId) {
          for (const item of calculatedRoleLayout) {
              if (svgP.y >= item.y && svgP.y <= item.y + item.totalHeight) {
@@ -673,11 +810,13 @@ export const Canvas: React.FC<CanvasProps> = ({
   };
 
   const handleDragOver = (e: React.DragEvent) => {
+      if (readOnly) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
   };
 
   const handleDrop = (e: React.DragEvent) => {
+      if (readOnly) return;
       e.preventDefault();
       const data = e.dataTransfer.getData('application/react-flow-node');
       if (data && onDropNode) {
@@ -695,6 +834,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const handleContextMenu = (e: React.MouseEvent, type: 'CANVAS' | 'NODE' | 'LINK' | 'ROLE', id?: string) => {
     e.preventDefault();
     e.stopPropagation();
+    if (readOnly) return;
     const svgP = getSVGPoint(e);
     onContextMenu({
       visible: true,
@@ -710,20 +850,20 @@ export const Canvas: React.FC<CanvasProps> = ({
   const renderHorizontalRuler = () => {
     const elements = [];
     for (let i = 0; i <= canvasWidth; i += CM_PIXELS) {
-        const x = i;
+        const x = i * zoomScale;
         elements.push(<line key={`maj-${i}`} x1={x} y1={10} x2={x} y2={RULER_SIZE} stroke="#9ca3af" strokeWidth={1} />);
         elements.push(<text key={`txt-${i}`} x={x + 2} y={8} fontSize={9} fill="#6b7280" className="select-none">{Math.round(i/CM_PIXELS)}</text>);
         
         for (let j = 1; j < 10; j++) {
-            const mx = x + (j * CM_PIXELS / 10);
-            if (mx > canvasWidth) break;
+            const mx = x + (j * CM_PIXELS * zoomScale / 10);
+            if (mx > renderedCanvasWidth) break;
             const h = j === 5 ? 8 : 4;
             const yStart = RULER_SIZE - h;
             elements.push(<line key={`min-${i}-${j}`} x1={mx} y1={yStart} x2={mx} y2={RULER_SIZE} stroke="#d1d5db" strokeWidth={1} />);
         }
     }
     return (
-        <svg width={canvasWidth} height={RULER_SIZE} className="bg-gray-50 border-b border-gray-300 display-block">
+        <svg width={renderedCanvasWidth} height={RULER_SIZE} className="bg-gray-50 border-b border-gray-300 display-block">
              {elements}
         </svg>
     );
@@ -732,7 +872,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const renderVerticalRuler = () => {
     const elements = [];
     for (let i = 0; i <= canvasHeight; i += CM_PIXELS) {
-        const y = i;
+        const y = i * zoomScale;
         elements.push(<line key={`maj-${i}`} x1={10} y1={y} x2={RULER_SIZE} y2={y} stroke="#9ca3af" strokeWidth={1} />);
         elements.push(
             <text key={`txt-${i}`} x={2} y={y - 2} fontSize={9} fill="#6b7280" className="select-none" transform={`rotate(-90, 8, ${y})`}>
@@ -741,15 +881,15 @@ export const Canvas: React.FC<CanvasProps> = ({
         );
 
         for (let j = 1; j < 10; j++) {
-            const my = y + (j * CM_PIXELS / 10);
-            if (my > canvasHeight) break;
+            const my = y + (j * CM_PIXELS * zoomScale / 10);
+            if (my > renderedCanvasHeight) break;
             const w = j === 5 ? 8 : 4;
             const xStart = RULER_SIZE - w;
             elements.push(<line key={`min-${i}-${j}`} x1={xStart} y1={my} x2={RULER_SIZE} y2={my} stroke="#d1d5db" strokeWidth={1} />);
         }
     }
     return (
-        <svg width={RULER_SIZE} height={canvasHeight} className="bg-gray-50 border-r border-gray-300 display-block">
+        <svg width={RULER_SIZE} height={renderedCanvasHeight} className="bg-gray-50 border-r border-gray-300 display-block">
             {elements}
         </svg>
     );
@@ -757,6 +897,169 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   const horizontalRuler = renderHorizontalRuler();
   const verticalRuler = renderVerticalRuler();
+
+  /** Renders the page-specific Map name with the project-wide shared presentation style. */
+  const renderMapNameHeader = () => {
+    const style = effectiveMapNameStyle;
+    return (
+      <g
+        className={`map-name-layer ${canDragMapName ? 'cursor-ew-resize' : ''}`}
+        data-testid="map-name-layer"
+        aria-label="Process Map Name"
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          setIsMapNameSelected(true);
+          onSelectionChange([], []);
+          if (!canDragMapName) {
+            event.stopPropagation();
+            return;
+          }
+          const svgPoint = getSVGPoint(event);
+          setDragState({
+            type: 'MAP_NAME',
+            startX: svgPoint.x,
+            startY: svgPoint.y,
+            initialData: { x: style.X },
+          });
+          event.stopPropagation();
+        }}
+      >
+        <rect
+          data-testid="map-name-background"
+          x={style.X}
+          y={style.Y}
+          width={style.WIDTH}
+          height={style.HEIGHT}
+          rx={style.BORDER_RADIUS}
+          ry={style.BORDER_RADIUS}
+          fill={style.BACKGROUND_COLOR}
+          stroke={style.BORDER_COLOR}
+          strokeWidth={style.BORDER_WIDTH}
+          strokeDasharray={getStrokeDashArray(style.BORDER_STYLE)}
+        />
+        <foreignObject x={style.X} y={style.Y} width={style.WIDTH} height={style.HEIGHT} pointerEvents="none">
+          <div
+            data-testid="map-name-text"
+            style={{
+              alignItems: 'center',
+              boxSizing: 'border-box',
+              color: style.TEXT_COLOR,
+              display: 'flex',
+              fontFamily: style.FONT_FAMILY,
+              fontSize: `${style.FONT_SIZE}px`,
+              fontStyle: style.FONT_STYLE,
+              fontWeight: style.FONT_WEIGHT,
+              height: '100%',
+              justifyContent: 'center',
+              overflow: 'hidden',
+              padding: '2px 8px',
+              textAlign: 'center',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              width: '100%',
+            }}
+          >
+            {mapName}
+          </div>
+        </foreignObject>
+        {isMapNameSelected && (
+          <g data-testid="map-name-selection" data-export-exclude="true">
+            <rect
+              x={style.X}
+              y={style.Y}
+              width={style.WIDTH}
+              height={style.HEIGHT}
+              rx={style.BORDER_RADIUS}
+              ry={style.BORDER_RADIUS}
+              fill="none"
+              stroke="#2563eb"
+              strokeWidth={1}
+              vectorEffect="non-scaling-stroke"
+              pointerEvents="none"
+            />
+            {([
+              ['nw', style.X, style.Y],
+              ['n', style.X + style.WIDTH / 2, style.Y],
+              ['ne', style.X + style.WIDTH, style.Y],
+              ['e', style.X + style.WIDTH, style.Y + style.HEIGHT / 2],
+              ['se', style.X + style.WIDTH, style.Y + style.HEIGHT],
+              ['s', style.X + style.WIDTH / 2, style.Y + style.HEIGHT],
+              ['sw', style.X, style.Y + style.HEIGHT],
+              ['w', style.X, style.Y + style.HEIGHT / 2],
+            ] as Array<[ResizeHandle, number, number]>).map(([handle, x, y]) => (
+              <rect
+                key={`map-name-selection-handle-${handle}`}
+                data-testid={`map-name-resize-${handle}`}
+                x={x - 3}
+                y={y - 3}
+                width={6}
+                height={6}
+                fill="white"
+                stroke="#2563eb"
+                strokeWidth={1}
+                vectorEffect="non-scaling-stroke"
+                className={
+                  handle === 'n' || handle === 's' ? 'cursor-ns-resize'
+                    : handle === 'e' || handle === 'w' ? 'cursor-ew-resize'
+                      : handle === 'nw' || handle === 'se' ? 'cursor-nwse-resize'
+                        : 'cursor-nesw-resize'
+                }
+                pointerEvents={canDragMapName ? 'all' : 'none'}
+                onMouseDown={(event) => {
+                  if (!canDragMapName || event.button !== 0) return;
+                  const svgPoint = getSVGPoint(event);
+                  setDragState({
+                    type: 'MAP_NAME_RESIZE',
+                    handleType: handle,
+                    startX: svgPoint.x,
+                    startY: svgPoint.y,
+                    initialData: {
+                      x: style.X,
+                      y: style.Y,
+                      width: style.WIDTH,
+                      height: style.HEIGHT,
+                    },
+                  });
+                  event.stopPropagation();
+                }}
+              />
+            ))}
+          </g>
+        )}
+      </g>
+    );
+  };
+
+  /** Shows the exact paper center while movable objects or the Map Name are being dragged. */
+  const renderDragCenterGuides = () => {
+    if (dragState.type !== 'NODE' && dragState.type !== 'NODE_COPY_PENDING' && dragState.type !== 'MAP_NAME') return null;
+    return (
+      <g data-testid="drag-center-guides" data-export-exclude="true" pointerEvents="none">
+        <line
+          data-testid="drag-center-guide-vertical"
+          x1={canvasWidth / 2}
+          y1={0}
+          x2={canvasWidth / 2}
+          y2={canvasHeight}
+          stroke="#2563eb"
+          strokeWidth={1}
+          strokeDasharray="5 5"
+          vectorEffect="non-scaling-stroke"
+        />
+        <line
+          data-testid="drag-center-guide-horizontal"
+          x1={0}
+          y1={canvasHeight / 2}
+          x2={canvasWidth}
+          y2={canvasHeight / 2}
+          stroke="#2563eb"
+          strokeWidth={1}
+          strokeDasharray="5 5"
+          vectorEffect="non-scaling-stroke"
+        />
+      </g>
+    );
+  };
 
   /** Renders phase headers and hover-revealed width resize handles. */
   const renderPhases = () => {
@@ -771,18 +1074,18 @@ export const Canvas: React.FC<CanvasProps> = ({
     const headerHeight = currentPhaseHeight;
 
     const ARROW_DEPTH = 20;
+    const phaseLayouts = phases.map(phase => {
+        const x = cumulativeX;
+        cumulativeX += phase.WIDTH;
+        return { phase, x, width: phase.WIDTH };
+    });
 
     return (
         <g className="phases-layer">
-            {phases.map(phase => {
-                const x = cumulativeX;
-                const width = phase.WIDTH;
-                const isPhaseResizing = dragState.type === 'PHASE_BORDER' && dragState.targetId === phase.ID;
-                cumulativeX += width;
-                
-                const yTop = 2;
-                const yBottom = headerHeight - 2;
-                const yMid = headerHeight / 2;
+            {phaseLayouts.map(({ phase, x, width }) => {
+                const yTop = mapNameContentOffset + 2;
+                const yBottom = mapNameContentOffset + headerHeight - 2;
+                const yMid = mapNameContentOffset + (headerHeight / 2);
                 const xStart = x;
                 const xShoulder = x + width - ARROW_DEPTH;
                 const xTip = x + width;
@@ -813,7 +1116,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                         />
                          <text 
                              x={x + width / 2} 
-                             y={headerHeight / 2} 
+                             y={mapNameContentOffset + (headerHeight / 2)}
                              dy={4}
                              fill="#374151"
                              textAnchor="middle"
@@ -821,12 +1124,20 @@ export const Canvas: React.FC<CanvasProps> = ({
                              className="select-none"
                          >
                             {phase.NAME}
-                        </text>
-                         <g
-                             className="group cursor-col-resize"
-                             onMouseDown={(e) => {
-                                 const svgP = getSVGPoint(e);
-                                 setDragState({
+                         </text>
+                    </g>
+                );
+            })}
+            <g className="phase-width-resizers-layer" data-testid="phase-width-resizers-layer">
+                {phaseLayouts.map(({ phase, x, width }) => {
+                    const isPhaseResizing = dragState.type === 'PHASE_BORDER' && dragState.targetId === phase.ID;
+                    return (
+                        <g
+                            key={`phase-resizer-${phase.ID}`}
+                            className="group cursor-col-resize"
+                            onMouseDown={(e) => {
+                                const svgP = getSVGPoint(e);
+                                setDragState({
                                     type: 'PHASE_BORDER',
                                     targetId: phase.ID,
                                     startX: svgP.x,
@@ -834,22 +1145,23 @@ export const Canvas: React.FC<CanvasProps> = ({
                                     initialData: { width: phase.WIDTH }
                                 });
                                 e.stopPropagation();
-                             }}
-                         >
-                             <rect x={x + width - 5} y={0} width={10} height={headerHeight} fill="transparent" />
-                             <g
-                                 transform={`translate(${x + width}, ${headerHeight / 2})`}
-                                 className={`transition-opacity ${isPhaseResizing ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
-                                 data-testid={`phase-width-resizer-${phase.ID}`}
-                             >
-                                 <rect x={-5} y={-14} width={10} height={28} rx={5} fill="white" stroke="#94a3b8" strokeWidth={1} className="group-hover:stroke-blue-500 shadow-sm" />
-                                 <line x1={-2} y1={-6} x2={-2} y2={6} stroke="#cbd5e1" strokeWidth={1} className="group-hover:stroke-blue-400" />
-                                 <line x1={2} y1={-6} x2={2} y2={6} stroke="#cbd5e1" strokeWidth={1} className="group-hover:stroke-blue-400" />
-                             </g>
-                         </g>
-                    </g>
-                );
-            })}
+                            }}
+                        >
+                            <rect x={x + width - 5} y={mapNameContentOffset} width={10} height={headerHeight} fill="transparent" />
+                            <g
+                                transform={`translate(${x + width}, ${mapNameContentOffset + (headerHeight / 2)})`}
+                                className={`transition-opacity ${isPhaseResizing ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
+                                data-testid={`phase-width-resizer-${phase.ID}`}
+                                data-export-exclude="true"
+                            >
+                                <rect x={-5} y={-14} width={10} height={28} rx={5} fill="white" stroke="#94a3b8" strokeWidth={1} className="group-hover:stroke-blue-500 shadow-sm" />
+                                <line x1={-2} y1={-6} x2={-2} y2={6} stroke="#cbd5e1" strokeWidth={1} className="group-hover:stroke-blue-400" />
+                                <line x1={2} y1={-6} x2={2} y2={6} stroke="#cbd5e1" strokeWidth={1} className="group-hover:stroke-blue-400" />
+                            </g>
+                        </g>
+                    );
+                })}
+            </g>
         </g>
     );
   };
@@ -871,7 +1183,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     <line
                         key={`sep-${phase.ID}`}
                         x1={cumulativeX}
-                        y1={0}
+                        y1={mapNameContentOffset}
                         x2={cumulativeX}
                         y2={3000} 
                         stroke="#e5e7eb"
@@ -947,7 +1259,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   /** Renders one process object with its persisted border pattern and thickness. */
   const renderNode = (node: NodeData) => {
-    const isSelected = selectedNodeIds.has(node.ID);
+    const isSelected = selectedNodeIds.has(node.ID) || connectionGuideNodeIds.has(node.ID) || highlightedEndpointIds.has(node.ID);
     const borderWidth = getNodeBorderWidth(node);
     const commonProps = {
       stroke: isSelected ? '#2563eb' : (node.BORDER_COLOR || '#374151'),
@@ -971,38 +1283,50 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
 
     if (node.TYPE === NodeType.UNIT_PROCESS) {
+        const nameFillColor = node.NAME_FILL_COLOR || node.BACKGROUND_COLOR || 'white';
+        const nameTextColor = node.NAME_TEXT_COLOR || node.TEXT_COLOR || '#1f2937';
+        const nameTextStyle = { ...textStyle, color: nameTextColor };
         if (node.PROCESS_ID) {
             if (hideProcessIds) {
                  shape = (
                     <g>
-                        <rect width={node.WIDTH} height={node.HEIGHT} rx={4} {...commonProps} />
+                        <rect width={node.WIDTH} height={node.HEIGHT} rx={4} {...commonProps} fill={nameFillColor} />
                     </g>
                 );
                 textContent = (
                     <foreignObject width={node.WIDTH} height={node.HEIGHT} className="pointer-events-none">
                         <div style={{ ...FLEX_CENTER_STYLE, padding: '4px' }}>
-                            <span style={textStyle}>{node.LABEL}</span>
+                            <RichTextLabel value={node.LABEL} style={nameTextStyle} testId={`unit-process-name-${node.ID}`} />
                         </div>
                     </foreignObject>
                 );
             } else {
-                const headerHeight = 20;
+                const headerHeight = UNIT_PROCESS_HEADER_HEIGHT;
                 const bodyHeight = node.HEIGHT - headerHeight;
+                const processIdFillColor = node.PROCESS_ID_FILL_COLOR || node.BACKGROUND_COLOR || '#f9fafb';
+                const processIdTextColor = node.PROCESS_ID_TEXT_COLOR || node.TEXT_COLOR || '#4b5563';
                 
                 shape = (
                     <g>
-                        <rect width={node.WIDTH} height={node.HEIGHT} rx={4} {...commonProps} />
+                        <rect data-testid={`unit-process-name-fill-${node.ID}`} width={node.WIDTH} height={node.HEIGHT} rx={4} fill={nameFillColor} fillOpacity={node.FILL_OPACITY ?? 1} />
+                        <path
+                          data-testid={`unit-process-id-fill-${node.ID}`}
+                          d={`M 4 0 H ${node.WIDTH - 4} Q ${node.WIDTH} 0 ${node.WIDTH} 4 V ${headerHeight} H 0 V 4 Q 0 0 4 0 Z`}
+                          fill={processIdFillColor}
+                          fillOpacity={node.FILL_OPACITY ?? 1}
+                        />
+                        <rect width={node.WIDTH} height={node.HEIGHT} rx={4} {...commonProps} fill="none" />
                         <line x1={0} y1={headerHeight} x2={node.WIDTH} y2={headerHeight} stroke={commonProps.stroke} strokeWidth={1} />
                     </g>
                 );
                 textContent = (
                     <foreignObject width={node.WIDTH} height={node.HEIGHT} className="pointer-events-none">
                         <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
-                            <div style={{ height: `${headerHeight}px`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', fontWeight: 'bold', color: '#4b5563', backgroundColor: 'rgba(249, 250, 251, 0.5)', borderTopLeftRadius: '4px', borderTopRightRadius: '4px', fontFamily: FONT_FAMILY }}>
+                            <div data-testid={`unit-process-id-text-${node.ID}`} style={{ height: `${headerHeight}px`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', fontWeight: 'bold', color: processIdTextColor, fontFamily: FONT_FAMILY }}>
                                 {node.PROCESS_ID}
                             </div>
                             <div style={{ height: `${bodyHeight}px`, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '4px', textAlign: 'center', overflow: 'hidden' }}>
-                                <span style={textStyle}>{node.LABEL}</span>
+                                <RichTextLabel value={node.LABEL} style={nameTextStyle} testId={`unit-process-name-${node.ID}`} />
                             </div>
                         </div>
                     </foreignObject>
@@ -1011,13 +1335,13 @@ export const Canvas: React.FC<CanvasProps> = ({
         } else {
             shape = (
                 <g>
-                    <rect width={node.WIDTH} height={node.HEIGHT} rx={4} {...commonProps} />
+                    <rect width={node.WIDTH} height={node.HEIGHT} rx={4} {...commonProps} fill={nameFillColor} />
                 </g>
             );
             textContent = (
                  <foreignObject width={node.WIDTH} height={node.HEIGHT} className="pointer-events-none">
                     <div style={{ ...FLEX_CENTER_STYLE, padding: '4px' }}>
-                        <span style={textStyle}>{node.LABEL}</span>
+                        <RichTextLabel value={node.LABEL} style={nameTextStyle} testId={`unit-process-name-${node.ID}`} />
                     </div>
                 </foreignObject>
             );
@@ -1170,18 +1494,59 @@ export const Canvas: React.FC<CanvasProps> = ({
       );
       textContent = null;
     } else if (node.TYPE === NodeType.HELP) {
-       if (node.HELP_VISIBLE) {
-           shape = (
-            <g>
-                <rect width={node.WIDTH} height={node.HEIGHT} rx={4} {...commonProps} fill={node.BACKGROUND_COLOR || "#eff6ff"} stroke={isSelected ? '#2563eb' : (node.BORDER_COLOR || "#60a5fa")} />
-                <foreignObject width={node.WIDTH} height={node.HEIGHT}>
-                    <div style={{ padding: '8px', fontSize: '12px', overflow: 'auto', height: '100%', color: textColor || '#1e40af', fontFamily: FONT_FAMILY }}>
-                        <span style={{ fontWeight: 'bold', display: 'block', marginBottom: '4px' }}>Help</span>
-                        {node.DESCRIPTION || 'No description'}
-                    </div>
-                </foreignObject>
-            </g>
-           );
+        if (node.HELP_VISIBLE) {
+            const helpIconRadius = Math.min(13, Math.max(10, Math.min(node.WIDTH, node.HEIGHT) * 0.12));
+            shape = (
+             <g>
+                 <rect
+                     data-testid={`help-expanded-rect-${node.ID}`}
+                     width={node.WIDTH}
+                     height={node.HEIGHT}
+                     rx={4}
+                     {...commonProps}
+                     fill={node.BACKGROUND_COLOR || "#eff6ff"}
+                     stroke={isSelected ? '#2563eb' : (node.BORDER_COLOR || "#60a5fa")}
+                 />
+                 <foreignObject width={node.WIDTH} height={node.HEIGHT}>
+                     <div style={{ padding: '8px', fontSize: '12px', overflow: 'auto', height: '100%', color: textColor || '#1e40af', fontFamily: FONT_FAMILY }}>
+                         <span style={{ fontWeight: 'bold', display: 'block', marginBottom: '4px' }}>{node.LABEL || 'Help'}</span>
+                        {isRichTextEmpty(node.DESCRIPTION || '') ? (
+                            <span>No description</span>
+                        ) : (
+                            <div
+                                className="help-rich-text [&_ol]:list-decimal [&_ol]:pl-4 [&_ul]:list-disc [&_ul]:pl-4"
+                                style={{ whiteSpace: 'pre-wrap' }}
+                                dangerouslySetInnerHTML={{ __html: sanitizeRichText(node.DESCRIPTION || '') }}
+                            />
+                         )}
+                     </div>
+                 </foreignObject>
+                 <g
+                     data-testid={`help-expanded-icon-${node.ID}`}
+                     className="pointer-events-none"
+                     aria-hidden="true"
+                 >
+                     <circle
+                         cx={0}
+                         cy={0}
+                         r={helpIconRadius}
+                         fill={node.BORDER_COLOR || '#60a5fa'}
+                         stroke="#2563eb"
+                         strokeWidth={1}
+                     />
+                     <text
+                         x={0}
+                         y={0}
+                         dy="0.35em"
+                         textAnchor="middle"
+                         fill="#ffffff"
+                         style={{ fontSize: `${helpIconRadius * 1.15}px`, fontWeight: 'bold', fontFamily: FONT_FAMILY }}
+                     >
+                         ?
+                     </text>
+                 </g>
+             </g>
+            );
        } else {
            const radius = Math.min(node.WIDTH, node.HEIGHT) / 2;
            shape = (
@@ -1229,7 +1594,8 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     // Determine if the node should be clickable (as a link)
     // Only Unit Processes with URL, when IDs are hidden (Viewer mode mainly)
-    const isClickable = hideProcessIds && node.URL && node.TYPE === NodeType.UNIT_PROCESS;
+    const safeNodeUrl = getSafeNodeUrl(node.URL);
+    const isClickable = Boolean(hideProcessIds && safeNodeUrl && node.TYPE === NodeType.UNIT_PROCESS);
     
     const nodeContent = (
       <>
@@ -1243,6 +1609,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         key={node.ID} 
         data-testid={`process-node-${node.ID}`}
         transform={`translate(${node.X}, ${node.Y})`}
+        onMouseEnter={() => setHoveredNodeId(node.ID)}
+        onMouseLeave={() => setHoveredNodeId(current => current === node.ID ? null : current)}
         onDoubleClick={(e) => { e.stopPropagation(); onDoubleClickHandler('NODE', node.ID); }}
         onContextMenu={(e) => handleContextMenu(e, 'NODE', node.ID)}
         onClick={(e) => {
@@ -1252,7 +1620,7 @@ export const Canvas: React.FC<CanvasProps> = ({
         className={isClickable ? "cursor-pointer" : ""}
       >
         {isClickable ? (
-            <a href={node.URL} target="_blank" rel="noopener noreferrer">
+            <a href={safeNodeUrl!} target="_blank" rel="noopener noreferrer">
                 {nodeContent}
             </a>
         ) : (
@@ -1267,16 +1635,9 @@ export const Canvas: React.FC<CanvasProps> = ({
     const layout = linkLayouts[link.ID];
     if (!layout) return null;
 
-    const { path: basicPath, points } = layout;
+    const { path: basicPath } = layout;
     const isSelected = selectedLinkIds.has(link.ID);
-
-    const otherPaths = visibleLinks
-        .filter(l => l.ID !== link.ID)
-        .map(l => linkLayouts[l.ID]?.path)
-        .filter(p => p !== undefined) as string[];
-
-    const finalPath = generatePathWithJumps(points, otherPaths);
-    const d = finalPath || basicPath;
+    const d = renderedLinkPaths[link.ID] || basicPath;
 
     return (
       <g 
@@ -1285,6 +1646,8 @@ export const Canvas: React.FC<CanvasProps> = ({
         onDoubleClick={(e) => { e.stopPropagation(); onDoubleClickHandler('LINK', link.ID); }}
         onContextMenu={(e) => handleContextMenu(e, 'LINK', link.ID)}
         className="group cursor-pointer"
+        onMouseEnter={() => setHoveredLinkId(link.ID)}
+        onMouseLeave={() => setHoveredLinkId(current => current === link.ID ? null : current)}
       >
         <path d={d} stroke="transparent" strokeWidth="12" fill="none" />
         
@@ -1322,10 +1685,25 @@ export const Canvas: React.FC<CanvasProps> = ({
 
     return (
         <g className="overlays-layer">
+            {(dragState.type === 'CONNECTING' || dragState.type === 'LINK_ANCHOR') && Array.from(connectionGuideNodeIds).flatMap(nodeId => {
+                const node = visibleNodes.find(item => item.ID === nodeId);
+                if (!node) return [];
+                return getConnectionAnchorCandidates(node, !hideProcessIds).map((relative, index) => {
+                    const position = getAbsoluteAnchor(node, relative);
+                    return (
+                        <g key={`connection-anchor-${node.ID}-${index}`} data-testid={`connection-anchor-${node.ID}-${index}`} data-export-exclude="true" pointerEvents="none" aria-hidden="true">
+                            <circle cx={position.X} cy={position.Y} r={5} fill="white" stroke="#2563eb" strokeWidth={2} />
+                            <circle cx={position.X} cy={position.Y} r={1.5} fill="#2563eb" />
+                        </g>
+                    );
+                });
+            })}
+
             {phases.length > 0 && (() => {
                  const totalPhaseWidth = phases.reduce((acc, p) => acc + p.WIDTH, 0);
                  const resizeHandleCenterX = roleHeaderWidth + 24;
                  const headerHeight = currentPhaseHeight;
+                 const headerBottom = mapNameContentOffset + headerHeight;
                  const isPhaseHeightResizing = dragState.type === 'PHASE_HEIGHT';
                  return (
                      <g 
@@ -1343,16 +1721,16 @@ export const Canvas: React.FC<CanvasProps> = ({
                     >
                          <rect 
                             x={roleHeaderWidth} 
-                            y={headerHeight - 4} 
+                            y={headerBottom - 4}
                             width={Math.max(3000, totalPhaseWidth)} 
                             height={8} 
                             fill="transparent"
                          />
                          <line 
                             x1={roleHeaderWidth} 
-                            y1={headerHeight} 
+                            y1={headerBottom}
                             x2={Math.max(3000, roleHeaderWidth + totalPhaseWidth)} 
-                            y2={headerHeight} 
+                            y2={headerBottom}
                             stroke={isPhaseHeightResizing ? '#93c5fd' : 'transparent'}
                             strokeWidth={2}
                             strokeDasharray="4 2"
@@ -1360,9 +1738,10 @@ export const Canvas: React.FC<CanvasProps> = ({
                          />
                           
                          <g
-                            transform={`translate(${resizeHandleCenterX}, ${headerHeight})`}
+                            transform={`translate(${resizeHandleCenterX}, ${headerBottom})`}
                             className={`transition-opacity ${isPhaseHeightResizing ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
                             data-testid="phase-height-resizer"
+                            data-export-exclude="true"
                          >
                             <rect x={-14} y={-5} width={28} height={10} rx={5} fill="white" stroke="#94a3b8" strokeWidth={1} className="group-hover:stroke-blue-500 shadow-sm" />
                             <line x1={-6} y1={-2} x2={6} y2={-2} stroke="#cbd5e1" strokeWidth={1} className="group-hover:stroke-blue-400" />
@@ -1397,12 +1776,13 @@ export const Canvas: React.FC<CanvasProps> = ({
                 ) : null;
 
                 return (
-                    <g key={`resize-${nodeId}`}>
+                    <g key={`resize-${nodeId}`} data-export-exclude="true">
                         {handles.map(h => {
                             const pos = getGlobalHandlePos(node, h);
                             return (
                                 <rect 
                                     key={h}
+                                    data-testid={`node-resize-${nodeId}-${h}`}
                                     x={pos.X - 4} y={pos.Y - 4} width={8} height={8}
                                     fill="white" stroke="#2563eb" strokeWidth={1}
                                     className="cursor-pointer hover:fill-blue-100"
@@ -1423,12 +1803,18 @@ export const Canvas: React.FC<CanvasProps> = ({
                 const endPos = layout.points[layout.points.length - 1];
 
                 return (
-                    <g key={`anchor-${linkId}`}>
+                    <g key={`anchor-${linkId}`} data-export-exclude="true">
                         {startPos && (
-                            <circle cx={startPos.X} cy={startPos.Y} r={5} fill="#2563eb" stroke="white" strokeWidth={2} className="cursor-crosshair" />
+                            <circle data-testid={`link-source-anchor-${linkId}`} cx={startPos.X} cy={startPos.Y} r={5} fill="#2563eb" stroke="white" strokeWidth={2} className="cursor-crosshair" onMouseDown={(event) => {
+                                setDragState({ type: 'LINK_ANCHOR', targetId: link.ID, handleType: 'source', startX: startPos.X, startY: startPos.Y });
+                                event.stopPropagation();
+                            }} />
                         )}
                         {endPos && (
-                            <circle cx={endPos.X} cy={endPos.Y} r={5} fill="#2563eb" stroke="white" strokeWidth={2} className="cursor-crosshair" />
+                            <circle data-testid={`link-target-anchor-${linkId}`} cx={endPos.X} cy={endPos.Y} r={5} fill="#2563eb" stroke="white" strokeWidth={2} className="cursor-crosshair" onMouseDown={(event) => {
+                                setDragState({ type: 'LINK_ANCHOR', targetId: link.ID, handleType: 'target', startX: endPos.X, startY: endPos.Y });
+                                event.stopPropagation();
+                            }} />
                         )}
                         {layout.segmentHandles?.map((h, idx) => (
                              <circle 
@@ -1480,7 +1866,8 @@ export const Canvas: React.FC<CanvasProps> = ({
                             <g
                                 transform={`translate(${handleWidth/2}, 0)`}
                                 className={`transition-opacity ${isRoleResizing ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
-                                data-testid={`role-resizer-${item.role.ID}`}
+                        data-testid={`role-resizer-${item.role.ID}`}
+                        data-export-exclude="true"
                             >
                                 <rect x={-14} y={-5} width={28} height={10} rx={5} fill="white" stroke="#94a3b8" strokeWidth={1} className="group-hover:stroke-blue-500 shadow-sm" />
                                 <line x1={-6} y1={-2} x2={6} y2={-2} stroke="#cbd5e1" strokeWidth={1} className="group-hover:stroke-blue-400" />
@@ -1541,6 +1928,18 @@ export const Canvas: React.FC<CanvasProps> = ({
     <div className="flex-1 h-full bg-white relative overflow-hidden flex flex-col">
       <div data-testid="canvas-breadcrumb" className="h-6 bg-gray-50 border-b border-gray-200 flex items-center justify-between px-3 text-[11px] text-gray-600 shrink-0">
         <div className="flex items-center min-w-0">
+          {needsRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={refreshing}
+              className="mr-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 disabled:cursor-wait"
+              aria-label={`${mapName} 변경사항 다시 불러오기`}
+              title="변경사항 다시 불러오기"
+            >
+              <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''}/>
+            </button>
+          )}
           <button className="flex items-center hover:text-blue-600 truncate" onClick={() => onNavigate(null)}>
             <Home size={12} className="mr-1 shrink-0" /> {mapName}
           </button>
@@ -1556,19 +1955,31 @@ export const Canvas: React.FC<CanvasProps> = ({
             </React.Fragment>
           ))}
         </div>
-        <label className="ml-3 flex items-center gap-1.5 shrink-0" title="현재 Process Map의 용지 크기">
-          <span className="font-semibold text-gray-500">용지</span>
-          <select
-            value={paperSize}
-            onChange={(event) => onPaperSizeChange(event.target.value as PaperSize)}
-            className="h-6 rounded border border-gray-300 bg-white px-1.5 text-[11px] font-semibold text-gray-700 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-            aria-label="현재 Process Map 용지 크기"
-          >
-            {(Object.keys(PAPER_SIZES) as PaperSize[]).map((size) => (
-              <option key={size} value={size}>{PAPER_SIZES[size].label}</option>
-            ))}
-          </select>
-        </label>
+        <div className="ml-3 flex items-center gap-2 shrink-0">
+          <div className="flex items-center rounded border border-gray-300 bg-white" aria-label="Process Map 확대 축소">
+            <button type="button" onClick={() => setZoomPercent(value => Math.max(MIN_ZOOM_PERCENT, value - ZOOM_STEP_PERCENT))} disabled={zoomPercent <= MIN_ZOOM_PERCENT} aria-label="Zoom out" title="축소 (-5%)" className="flex h-6 w-6 items-center justify-center text-gray-600 hover:bg-gray-100 disabled:cursor-not-allowed disabled:text-gray-300">
+              <Minus size={13} />
+            </button>
+            <span className="w-10 border-x border-gray-200 text-center text-[10px] font-bold text-gray-600" aria-live="polite">{zoomPercent}%</span>
+            <button type="button" onClick={() => setZoomPercent(value => Math.min(MAX_ZOOM_PERCENT, value + ZOOM_STEP_PERCENT))} disabled={zoomPercent >= MAX_ZOOM_PERCENT} aria-label="Zoom in" title="확대 (+5%)" className="flex h-6 w-6 items-center justify-center text-gray-600 hover:bg-gray-100 disabled:cursor-not-allowed disabled:text-gray-300">
+              <Plus size={13} />
+            </button>
+          </div>
+          <label className="flex items-center gap-1.5" title="현재 Process Map의 용지 크기">
+            <span className="font-semibold text-gray-500">용지</span>
+            <select
+              value={paperSize}
+              disabled={readOnly}
+              onChange={(event) => onPaperSizeChange(event.target.value as PaperSize)}
+              className="h-6 rounded border border-gray-300 bg-white px-1.5 text-[11px] font-semibold text-gray-700 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+              aria-label="현재 Process Map 용지 크기"
+            >
+              {(Object.keys(PAPER_SIZES) as PaperSize[]).map((size) => (
+                <option key={size} value={size}>{PAPER_SIZES[size].label}</option>
+              ))}
+            </select>
+          </label>
+        </div>
       </div>
 
       <div className="flex flex-col flex-1 overflow-hidden relative">
@@ -1596,17 +2007,21 @@ export const Canvas: React.FC<CanvasProps> = ({
                 <svg 
                   id="process-map-svg"
                   ref={svgRef}
-                   width={canvasWidth}
-                   height={canvasHeight}
+                   width={renderedCanvasWidth}
+                   height={renderedCanvasHeight}
+                   viewBox={`0 0 ${canvasWidth} ${canvasHeight}`}
+                   data-zoom-percent={zoomPercent}
+                   aria-readonly={readOnly}
                    className="block overflow-visible bg-white shadow-sm"
                   onMouseDown={handleMouseDown}
                   onContextMenu={(e) => handleContextMenu(e, 'CANVAS')}
                   onDoubleClick={() => onDoubleClickHandler('MAP')}
                   onDragOver={handleDragOver}
                   onDrop={handleDrop}
-                   style={{ fontFamily: FONT_FAMILY, width: canvasWidth, height: canvasHeight }}
+                   style={{ fontFamily: FONT_FAMILY, width: renderedCanvasWidth, height: renderedCanvasHeight }}
                 >
                   <Defs />
+                  {renderMapNameHeader()}
                   {renderPhases()}
                   {renderPhaseSeparators()}
                   <g className="roles-layer">{renderRoles()}</g>
@@ -1627,6 +2042,7 @@ export const Canvas: React.FC<CanvasProps> = ({
                     )}
                   </g>
                   {renderOverlays()}
+                  {renderDragCenterGuides()}
                   
                   {dragState.type === 'SELECTION_BOX' && dragState.currentX && (
                       <rect 

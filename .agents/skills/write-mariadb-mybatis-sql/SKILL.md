@@ -22,6 +22,11 @@ Write database artifacts for MariaDB and enforce every rule in this skill. Inspe
 
 ## Name database objects
 
+- Prefix every ProcessMap application table name with `PRCM_` without exception, for example `PRCM_PROCESS_MAP` and `PRCM_USER`.
+- Never create, rename, alter, reference, or drop an application table whose name does not start with `PRCM_`.
+- Before creating or migrating tables, inspect the target schema for existing `PRCM_%` tables and all proposed names.
+- If an existing table or database object conflicts with a proposed ProcessMap object, stop without changing the database and ask the user how to proceed. Never overwrite, reuse, rename, or drop an existing object by assumption.
+- Keep the `PRCM_` prefix when deriving primary key, foreign key, constraint, and index names where practical, while respecting MariaDB identifier-length limits.
 - Write every table, column, primary key, foreign key, constraint, sequence-like object, and index name in uppercase `SNAKE_CASE`.
 - Use meaningful English identifiers. Avoid unexplained abbreviations.
 - Write SQL reserved words and SQL function names in uppercase, including `SELECT`, `FROM`, `WHERE`, `INSERT`, `INTO`, `VALUES`, `UPDATE`, `SET`, `DELETE`, `JOIN`, `ON`, `ORDER BY`, `GROUP BY`, `COUNT`, `COALESCE`, and `NOW`.
@@ -37,11 +42,11 @@ Write database artifacts for MariaDB and enforce every rule in this skill. Inspe
 Use this pattern:
 
 ```sql
-CREATE TABLE PROCESS_MAP (
+CREATE TABLE PRCM_PROCESS_MAP (
     PROCESS_MAP_ID BIGINT NOT NULL AUTO_INCREMENT COMMENT '프로세스 맵 식별자',
     PROCESS_MAP_NAME VARCHAR(200) NOT NULL COMMENT '프로세스 맵 이름',
     CREATED_AT DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '생성 일시',
-    CONSTRAINT PK_PROCESS_MAP PRIMARY KEY (PROCESS_MAP_ID)
+    CONSTRAINT PK_PRCM_PROCESS_MAP PRIMARY KEY (PROCESS_MAP_ID)
 ) COMMENT = '프로세스 맵 기본 정보';
 ```
 
@@ -89,7 +94,7 @@ Replace the sample namespace with the Mapper XML's real fully qualified namespac
          PM.PROCESS_MAP_ID,
          PM.PROCESS_MAP_NAME,
          PM.CREATED_AT
-    FROM PROCESS_MAP PM
+    FROM PRCM_PROCESS_MAP PM
    WHERE 1 = 1
      AND PM.USE_YN = #{useYn}
    ORDER BY PM.PROCESS_MAP_ID DESC
@@ -98,7 +103,7 @@ Replace the sample namespace with the Mapper XML's real fully qualified namespac
 <!-- 프로세스 맵을 수정 -->
 <update id="updateProcessMap">
   UPDATE /* com.example.processmap.mapper.ProcessMapMapper.updateProcessMap */
-         PROCESS_MAP PM
+         PRCM_PROCESS_MAP PM
      SET PM.PROCESS_MAP_NAME = #{processMapName},
          PM.UPDATED_AT = NOW()
    WHERE 1 = 1
@@ -108,7 +113,7 @@ Replace the sample namespace with the Mapper XML's real fully qualified namespac
 <!-- 프로세스 맵을 등록 -->
 <insert id="insertProcessMap" useGeneratedKeys="true" keyProperty="processMapId">
   INSERT /* com.example.processmap.mapper.ProcessMapMapper.insertProcessMap */
-    INTO PROCESS_MAP (
+    INTO PRCM_PROCESS_MAP (
          PROCESS_MAP_NAME,
          CREATED_AT
     ) VALUES (
@@ -120,7 +125,7 @@ Replace the sample namespace with the Mapper XML's real fully qualified namespac
 <!-- 프로세스 맵을 삭제 -->
 <delete id="deleteProcessMap">
   DELETE PM
-    FROM PROCESS_MAP PM
+    FROM PRCM_PROCESS_MAP PM
    WHERE 1 = 1
      AND PM.PROCESS_MAP_ID = #{processMapId}
 </delete>
@@ -131,6 +136,7 @@ For `DELETE`, follow the project's required role comment and `WHERE 1 = 1` struc
 ## Review before handoff
 
 - Confirm the SQL is valid for MariaDB.
+- Confirm every ProcessMap application table begins with `PRCM_` and no proposed object conflicts with an existing schema object.
 - Confirm all database identifiers use uppercase `SNAKE_CASE`.
 - Confirm every table and column has a meaningful comment.
 - Confirm every statement has a role comment immediately above it.

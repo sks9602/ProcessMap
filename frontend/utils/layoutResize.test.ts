@@ -1,8 +1,30 @@
 import { describe, expect, it } from 'vitest';
 import type { Role } from '../types';
-import { fitBoundedSegments, getLeafRolesInDisplayOrder, getRoleHeaderWidth, resizeBoundedSegments } from './layoutResize';
+import {
+  distributeSegmentsEvenly,
+  fitBoundedSegments,
+  getLeafRolesInDisplayOrder,
+  getRoleHeaderWidth,
+  resizeBoundedSegments,
+  segmentsFillAvailableSize,
+} from './layoutResize';
 
 describe('bounded role and phase resizing', () => {
+  it('evenly divides the full paper dimension for automatic segment sizing', () => {
+    const result = distributeSegmentsEvenly([
+      { id: 'first', size: 150, minimum: 50 },
+      { id: 'second', size: 150, minimum: 50 },
+      { id: 'third', size: 150, minimum: 50 },
+    ], 750);
+
+    expect(Object.fromEntries(result)).toEqual({ first: 250, second: 250, third: 250 });
+    expect(segmentsFillAvailableSize([
+      { id: 'first', size: 250, minimum: 50 },
+      { id: 'second', size: 250, minimum: 50 },
+      { id: 'third', size: 250, minimum: 50 },
+    ], 750)).toBe(true);
+  });
+
   it('moves an internal boundary by inversely resizing the following segment', () => {
     const result = resizeBoundedSegments([
       { id: 'first', size: 200, minimum: 50 },

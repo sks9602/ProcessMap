@@ -6,12 +6,18 @@ import { AuthModal } from './AuthModal';
 function renderAuthModal() {
   const onLogin = vi.fn().mockResolvedValue(undefined);
   const onSignup = vi.fn().mockResolvedValue(undefined);
-  const onOAuthLogin = vi.fn().mockResolvedValue(undefined);
-  render(<AuthModal initialMode="LOGIN" isOpen onClose={vi.fn()} onLogin={onLogin} onSignup={onSignup} onOAuthLogin={onOAuthLogin} />);
-  return { onLogin, onSignup, onOAuthLogin };
+  render(<AuthModal initialMode="LOGIN" isOpen onClose={vi.fn()} onLogin={onLogin} onSignup={onSignup} />);
+  return { onLogin, onSignup };
 }
 
 describe('AuthModal', () => {
+  it('keeps the Process Map background bright and identifiable behind the login card', () => {
+    renderAuthModal();
+
+    expect(screen.getByTestId('auth-background-image')).toHaveClass('brightness-125', 'saturate-125', 'contrast-105');
+    expect(screen.getByTestId('auth-background-overlay')).toHaveClass('bg-slate-950/50', 'backdrop-blur-[1px]');
+  });
+
   it('opens Sign Up with the required registration fields', () => {
     renderAuthModal();
     fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
@@ -32,13 +38,11 @@ describe('AuthModal', () => {
     expect(onLogin).not.toHaveBeenCalled();
   });
 
-  it('offers Google, Naver, and Kakao mock OAuth login', () => {
-    const { onOAuthLogin } = renderAuthModal();
+  it('offers only email login and signup authentication', () => {
+    renderAuthModal();
 
-    expect(screen.getByRole('button', { name: 'Continue with Google' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Continue with Naver' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Continue with Kakao' }));
-
-    expect(onOAuthLogin).toHaveBeenCalledWith('kakao');
+    expect(screen.queryByRole('button', { name: 'Continue with Google' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Continue with Naver' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Continue with Kakao' })).not.toBeInTheDocument();
   });
 });

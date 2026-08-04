@@ -4,7 +4,7 @@ import { ArrowShape, LineStyle } from '../types';
 import { Toolbar } from './Toolbar';
 
 /** Renders the toolbar with stable no-op callbacks and a replaceable width handler. */
-function renderToolbar(onLineWidthChange = vi.fn()) {
+function renderToolbar(onLineWidthChange = vi.fn(), editingDisabled = false) {
   render(
     <Toolbar
       user={null}
@@ -28,15 +28,18 @@ function renderToolbar(onLineWidthChange = vi.fn()) {
       onExport={vi.fn()}
       onImport={vi.fn()}
       onDownloadImage={vi.fn()}
+      onDownloadSvg={vi.fn()}
       onSaveData={vi.fn()}
       onNewProject={vi.fn()}
       onEditProject={vi.fn()}
       onLoadProject={vi.fn()}
+      onManageParticipants={vi.fn()}
       onLoginClick={vi.fn()}
       onSignupClick={vi.fn()}
       onLogout={vi.fn()}
       onEditUser={vi.fn()}
       onToggleObjectList={vi.fn()}
+      editingDisabled={editingDisabled}
     />,
   );
 
@@ -63,6 +66,12 @@ describe('Toolbar line controls', () => {
     expect(screen.getByText('Line')).toBeInTheDocument();
     expect(screen.getByText('Align')).toBeInTheDocument();
     expect(screen.getByText('Data')).toBeInTheDocument();
+    expect(screen.getByText('Save')).toBeInTheDocument();
+    expect(screen.getByTitle('Download SVG')).toBeInTheDocument();
+    expect(screen.getByTitle('Save to Server (Ctrl+S)')).toBeInTheDocument();
+    expect(screen.getByTitle('Manage Participants')).toBeInTheDocument();
+    expect(screen.getByTitle('Solid Line')).toHaveClass('h-4');
+    expect(screen.getByRole('combobox', { name: 'Line width' })).toHaveClass('h-4');
   });
 
   it('shows the retained fill, stroke, and text colors in the toolbar swatches', () => {
@@ -71,5 +80,20 @@ describe('Toolbar line controls', () => {
     expect(screen.getByTestId('active-fill-color')).toHaveStyle({ backgroundColor: '#fef3c7' });
     expect(screen.getByTestId('active-stroke-color')).toHaveStyle({ backgroundColor: '#2563eb' });
     expect(screen.getByTestId('active-text-color')).toHaveStyle({ backgroundColor: '#111827' });
+  });
+
+  it('disables Process editing and Object through Align while the map is read-only', () => {
+    renderToolbar(vi.fn(), true);
+
+    expect(screen.getByTitle('New Map')).not.toBeDisabled();
+    expect(screen.getByTitle('Manage Actors')).toBeDisabled();
+    expect(screen.getByTitle('Manage Phases')).toBeDisabled();
+    expect(screen.getByTitle('Unit Process (ID)')).toBeDisabled();
+    expect(screen.getByTitle('Straight Line')).toBeDisabled();
+    expect(screen.getByTitle('Solid Line')).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: 'Line width' })).toBeDisabled();
+    expect(screen.getByTitle('Align Left')).toBeDisabled();
+    expect(screen.getByTitle('Download Image')).not.toBeDisabled();
+    expect(screen.getByTitle('Download SVG')).not.toBeDisabled();
   });
 });

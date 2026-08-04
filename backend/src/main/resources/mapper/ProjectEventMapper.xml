@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.processmap.event.ProjectEventMapper">
+  <!-- 프로젝트 이벤트 순번 원자적 증가 -->
+  <update id="incrementProjectRevision">
+    UPDATE /* com.processmap.event.ProjectEventMapper.incrementProjectRevision */ PROJECT PP
+       SET PP.PRCM_PROJECT_REVISION_NO=PP.PRCM_PROJECT_REVISION_NO+1,
+           PP.LAST_UPD_DT=UTC_TIMESTAMP(6), PP.LAST_UPD_USR_UID=CAST(#{actorUserId} AS CHAR)
+     WHERE 1 = 1 AND PP.PROJECT_ID=#{projectId} AND PP.VERSN=1.00000
+       AND PP.PRCM_PROJECT_STATUS_CODE='ACTIVE'
+  </update>
+  <!-- 프로젝트 현재 이벤트 순번 조회 -->
+  <select id="selectProjectRevision" resultType="long">
+    SELECT /* com.processmap.event.ProjectEventMapper.selectProjectRevision */ PP.PRCM_PROJECT_REVISION_NO
+      FROM PROJECT PP
+     WHERE 1 = 1 AND PP.PROJECT_ID=#{projectId} AND PP.VERSN=1.00000
+  </select>
+  <!-- 재연결 replay용 프로젝트 이벤트 등록 -->
+  <insert id="insertProjectEvent">
+    INSERT /* com.processmap.event.ProjectEventMapper.insertProjectEvent */ INTO PRCM_PROJECT_EVENT
+      (PROJECT_ID, ACTOR_USER_ID, PROJECT_REVISION_NO, EVENT_TYPE_CODE, AGGREGATE_TYPE_CODE, AGGREGATE_ID, EVENT_PAYLOAD, REQUEST_ID)
+    VALUES (#{projectId}, #{actorUserId}, #{revision}, #{eventType}, #{aggregateType}, #{aggregateId}, #{payload}, #{requestId})
+  </insert>
+  <!-- 요청 식별자로 생성 프로젝트 이벤트 식별자 조회 -->
+  <select id="selectProjectEventIdByRequest" resultType="long">
+    SELECT /* com.processmap.event.ProjectEventMapper.selectProjectEventIdByRequest */ PE.PROJECT_EVENT_ID
+      FROM PRCM_PROJECT_EVENT PE WHERE 1 = 1 AND PE.PROJECT_ID=#{projectId} AND PE.REQUEST_ID=#{requestId}
+  </select>
+  <!-- 프로젝트 이벤트 transactional outbox 등록 -->
+  <insert id="insertOutbox">
+    INSERT /* com.processmap.event.ProjectEventMapper.insertOutbox */ INTO PRCM_EVENT_OUTBOX
+      (PROJECT_EVENT_ID, PUBLISH_STATUS_CODE, RETRY_COUNT) VALUES (#{projectEventId}, 'PENDING', 0)
+  </insert>
+  <!-- STOMP 발행 성공 outbox 완료 처리 -->
+  <update id="markOutboxPublished">
+    UPDATE /* com.processmap.event.ProjectEventMapper.markOutboxPublished */ PRCM_EVENT_OUTBOX PEO
+       SET PEO.PUBLISH_STATUS_CODE='PUBLISHED', PEO.PUBLISHED_AT=UTC_TIMESTAMP()
+     WHERE 1 = 1 AND PEO.PROJECT_EVENT_ID=#{projectEventId} AND PEO.PUBLISH_STATUS_CODE='PENDING'
+  </update>
+</mapper>

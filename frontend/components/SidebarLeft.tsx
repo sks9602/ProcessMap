@@ -1,7 +1,7 @@
 
 import React, { useRef } from 'react';
-import { DiagramData, NodeType, NodeData } from '../types';
-import { GripVertical, LayoutDashboard } from 'lucide-react';
+import { DiagramData, NodeType, NodeData, type ProcessMapLock } from '../types';
+import { GripVertical, KeyRound, LayoutDashboard, LockKeyhole, RefreshCw, SquarePlus } from 'lucide-react';
 import { getPaperDimensions } from '../paperSizes';
 
 interface SidebarLeftProps {
@@ -12,6 +12,11 @@ interface SidebarLeftProps {
   onReorderDiagrams: (fromIndex: number, toIndex: number) => void;
   onContextMenu: (e: React.MouseEvent, type: 'MINIMAP', id?: string) => void;
   onUpdateDiagram: (id: string, updates: Partial<DiagramData>) => void;
+  onAddProcessMap: () => void;
+  staleDiagramIds?: ReadonlySet<string>;
+  refreshingDiagramIds?: ReadonlySet<string>;
+  onRefreshDiagram?: (id: string) => void;
+  mapLocks?: Readonly<Record<string, ProcessMapLock>>;
 }
 
 /** Builds a one-pixel preview border so solid SVG strokes remain continuous after minimap scaling. */
@@ -29,7 +34,12 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
   onDoubleClickDiagram,
   onReorderDiagrams,
   onContextMenu,
-  onUpdateDiagram
+  onUpdateDiagram,
+  onAddProcessMap,
+  staleDiagramIds = new Set(),
+  refreshingDiagramIds = new Set(),
+  onRefreshDiagram,
+  mapLocks = {},
 }) => {
   const dragItem = useRef<number | null>(null);
   const dragOverItem = useRef<number | null>(null);
@@ -160,16 +170,28 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
       className="w-64 bg-gray-50 border-r border-gray-200 flex flex-col h-full"
       onContextMenu={(e) => onContextMenu(e, 'MINIMAP')}
     >
-      <div className="p-4 border-b border-gray-200 bg-white">
-        <h2 className="text-sm font-bold text-gray-700 flex items-center">
-          <LayoutDashboard size={16} className="mr-2" />
-          Process Overview <span className="ml-1 text-xs font-semibold text-gray-500">({diagrams.length})</span>
+      <div data-testid="process-overview-header" className="h-10 px-3 border-b border-gray-200 bg-white flex items-center justify-between shrink-0">
+        <h2 className="text-sm font-bold text-gray-700 flex items-center min-w-0">
+          <LayoutDashboard size={16} className="mr-2 shrink-0" />
+          <span className="truncate">Process Overview</span>
+          <span className="ml-1 text-xs font-semibold text-gray-500">({diagrams.length})</span>
         </h2>
+        <button
+          type="button"
+          onClick={onAddProcessMap}
+          className="ml-2 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-gray-200 bg-white text-gray-500 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          aria-label="Add Process Map"
+          title="Add Process Map"
+        >
+          <SquarePlus size={17} strokeWidth={2} />
+        </button>
       </div>
       
       <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
         {diagrams.map((d, index) => {
           const paper = getPaperDimensions(d.PAPER_SIZE);
+          const mapLock = mapLocks[d.ID];
+          const ownsMapLock = Boolean(mapLock?.lockToken);
           return (
           <div 
             key={d.ID}
@@ -203,9 +225,26 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
                 {String(index + 1).padStart(2, '0')}
             </span>
             <div data-testid={`minimap-preview-${d.ID}`} className="h-28 bg-white mb-1 rounded border border-gray-300 shadow-inner relative overflow-hidden pointer-events-none">
-                <span className="absolute top-1 right-1 z-10 inline-flex items-center justify-center w-6 h-6 rounded bg-white/90 border border-gray-200 text-gray-500 shadow-sm" title="드래그하여 순서 변경" aria-hidden="true">
-                    <GripVertical size={14}/>
-                </span>
+                <div className="absolute top-1 right-1 z-10 flex items-center gap-1 pointer-events-auto">
+                  {staleDiagramIds.has(d.ID) && (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onRefreshDiagram?.(d.ID);
+                      }}
+                      disabled={refreshingDiagramIds.has(d.ID)}
+                      className="inline-flex h-6 w-6 items-center justify-center rounded border border-amber-300 bg-amber-50 text-amber-700 shadow-sm hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 disabled:cursor-wait"
+                      aria-label={`${d.NAME} 변경사항 다시 불러오기`}
+                      title="변경사항 다시 불러오기"
+                    >
+                      <RefreshCw size={13} className={refreshingDiagramIds.has(d.ID) ? 'animate-spin' : ''}/>
+                    </button>
+                  )}
+                  <span className="inline-flex h-6 w-6 items-center justify-center rounded border border-gray-200 bg-white/90 text-gray-500 shadow-sm" title="드래그하여 순서 변경" aria-hidden="true">
+                      <GripVertical size={14}/>
+                  </span>
+                </div>
                 {d.NODES.filter(n => !n.PARENT_ID).map((n) => (
                     <div 
                         key={n.ID} 
@@ -220,7 +259,20 @@ export const SidebarLeft: React.FC<SidebarLeftProps> = ({
                     />
                 ))}
             </div>
-            <h3 className="text-sm leading-tight font-semibold text-gray-800 truncate">{d.NAME}</h3>
+            <div className="flex min-w-0 items-center gap-1">
+              {mapLock && (
+                <span
+                  data-testid={`process-map-lock-${d.ID}`}
+                  className={`shrink-0 ${ownsMapLock ? 'relative inline-flex h-[15px] w-[15px] items-center justify-center text-emerald-600' : 'inline-flex text-amber-600'}`}
+                  aria-label={`${d.NAME} locked by ${mapLock.holder.name}`}
+                  title={`Locked by ${mapLock.holder.name}`}
+                >
+                  <LockKeyhole size={13} strokeWidth={2.2} />
+                  {ownsMapLock && <KeyRound data-testid={`process-map-lock-key-${d.ID}`} size={7} strokeWidth={2.6} className="absolute -bottom-0.5 -right-0.5 rounded-full bg-white" />}
+                </span>
+              )}
+              <h3 className="truncate text-sm font-semibold leading-tight text-gray-800">{d.NAME}</h3>
+            </div>
             <p className="text-xs leading-tight text-gray-500 truncate mb-1" title={d.DESCRIPTION || '설명이 없습니다.'} aria-label={`설명: ${d.DESCRIPTION || '설명이 없습니다.'}`}>{d.DESCRIPTION || '설명이 없습니다.'}</p>
             
             <div className="flex items-center space-x-2 pt-1 border-t border-gray-200" onClick={(e) => e.stopPropagation()}>

@@ -32,6 +32,6 @@ if (-not (Test-Path -LiteralPath $viteEntry)) {
 }
 
 Set-Location -LiteralPath $frontendDirectory
-Write-Host 'ProcessMap frontend: http://localhost:5173' -ForegroundColor Cyan
+Write-Host 'ProcessMap frontend: http://localhost:5173/prcm/' -ForegroundColor Cyan
 Write-Host '서버를 종료하려면 Ctrl+C를 누르세요.' -ForegroundColor DarkGray
 & $nodeExecutable $viteEntry --host 127.0.0.1 --port 5173
