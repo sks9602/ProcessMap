@@ -429,20 +429,29 @@ public class ProjectServiceImpl implements ProjectService {
     @Transactional
     public void ensureDefaultWorkspace(long userId, String usrUid, String userName, String defaultProjectId) {
         // 1. Lock and reuse the enterprise default project when it is a valid ProcessMap project.
-        if (defaultProjectId != null && mapper.selectProjectIdForUpdate(defaultProjectId) != null) {
+        // Query and lock the enterprise default project before repairing its membership.
+        String lockedDefaultProjectId = defaultProjectId == null
+                ? null : mapper.selectProjectIdForUpdate(defaultProjectId);
+        if (lockedDefaultProjectId != null) {
+            // Query an existing membership including legacy null and inactive status values.
             MemberRecord existing = mapper.selectMemberAnyStatus(defaultProjectId, userId);
             if (existing == null) {
+                // Derive OWNER or ADMIN from the enterprise project's creator and active ownership.
                 String role = mapper.selectDefaultProjectRole(defaultProjectId, usrUid);
+                // Insert the missing active default-project membership for the verified user.
                 if (role == null || mapper.insertMember(defaultProjectId, userId, role, userId) != 1) {
                     throw new IllegalStateException("Default project membership was not created");
                 }
             } else if (!"ACTIVE".equals(existing.memberStatusCode())) {
+                // Derive the effective role before restoring a null or inactive legacy membership.
                 String role = mapper.selectDefaultProjectRole(defaultProjectId, usrUid);
+                // Reactivate the existing membership without creating a duplicate row.
                 if (role == null || mapper.reactivateMember(defaultProjectId, userId, role, userId) != 1) {
                     throw new IllegalStateException("Default project membership was not reactivated");
                 }
             }
             // 2. Backfill a Main Process Map and synchronize both restore targets.
+            // Insert the starter Process Map only when the legacy project has none.
             mapper.insertDefaultProcessMapIfMissing(defaultProjectId, userId);
             persistDefaultProject(userId, defaultProjectId);
             return;

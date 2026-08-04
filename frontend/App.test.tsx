@@ -3,6 +3,17 @@ import { describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { authApi, collaborationApi, dataApi, projectApi } from './api';
 import { getProcessMapUpdateNotice, replaceRefreshedProcessMap } from './utils/processMapRefresh';
+import { LinkType, NodeType } from './types';
+import { DEFAULT_NEW_LINK } from './constants';
+
+vi.mock('./realtime', () => ({
+  /** Provides a connected project room so App integration tests exercise editable behavior. */
+  createProjectRealtimeClient: vi.fn((options: { onStatusChange: (status: 'CONNECTED' | 'DISCONNECTED') => void }) => ({
+    activate: () => options.onStatusChange('CONNECTED'),
+    deactivate: () => options.onStatusChange('DISCONNECTED'),
+    publish: vi.fn().mockReturnValue(true),
+  })),
+}));
 
 vi.mock('./components/CollaborationControls', () => ({
   /** Renders only the lock action and state needed by App integration tests. */
@@ -68,6 +79,8 @@ vi.mock('./api', () => ({
     getMapLock: vi.fn().mockResolvedValue(null),
     acquireMapLock: vi.fn(),
     releaseMapLock: vi.fn().mockResolvedValue(undefined),
+    createMap: vi.fn(),
+    deleteMap: vi.fn().mockResolvedValue(undefined),
     joinProject: vi.fn(),
   },
   getAccessToken: vi.fn().mockReturnValue(null),
@@ -83,6 +96,22 @@ function createDataTransfer() {
     getData: (type: string) => values.get(type) ?? '',
     setData: (type: string, value: string) => values.set(type, value),
   };
+}
+
+/** Provides identity SVG coordinates so App selection-box tests can use diagram values directly. */
+function mockAppCanvasCoordinates() {
+  const canvas = document.querySelector('#process-map-svg') as SVGSVGElement;
+  Object.defineProperty(canvas, 'createSVGPoint', {
+    value: () => ({
+      x: 0,
+      y: 0,
+      matrixTransform() { return { x: this.x, y: this.y }; },
+    }),
+  });
+  Object.defineProperty(canvas, 'getScreenCTM', {
+    value: () => ({ inverse: () => ({}) }),
+  });
+  return canvas;
 }
 
 describe('App project loading flow', () => {
@@ -454,5 +483,128 @@ describe('App project loading flow', () => {
 
     expect(await screen.findByRole('button', { name: 'Unlock' })).toBeInTheDocument();
     expect(screen.getByText('You hold the active map lock')).toBeInTheDocument();
+  });
+
+  it('deletes every selected Object and its attached connectors in one action', async () => {
+    const project = { id: 'project-delete-selection', name: 'Delete Selection', customer: 'Customer', startDate: '2026-01-01', endDate: '2026-12-31', myRole: 'OWNER' as const };
+    const diagrams = [{
+      ID: 'map-delete-selection',
+      NAME: 'Delete Selection Map',
+      DESCRIPTION: '',
+      NODES: [
+        { ID: 'node-delete-a', TYPE: NodeType.UNIT_PROCESS, PARENT_ID: null, LABEL: 'Delete A', X: 100, Y: 100, WIDTH: 100, HEIGHT: 50 },
+        { ID: 'node-delete-b', TYPE: NodeType.UNIT_PROCESS, PARENT_ID: null, LABEL: 'Delete B', X: 240, Y: 100, WIDTH: 100, HEIGHT: 50 },
+      ],
+      LINKS: [{
+        ...DEFAULT_NEW_LINK,
+        ID: 'link-delete-selection',
+        SOURCE_ID: 'node-delete-a',
+        TARGET_ID: 'node-delete-b',
+        PARENT_ID: null,
+        TYPE: LinkType.STRAIGHT,
+      }],
+      ROLES: [],
+      PHASES: [],
+      PAPER_SIZE: 'A4' as const,
+    }];
+    const serverLocks = new Map<string, NonNullable<Awaited<ReturnType<typeof collaborationApi.getMapLock>>>>();
+    vi.mocked(authApi.me).mockResolvedValueOnce({ id: 'user-delete', email: 'delete@example.com', name: 'Delete Owner' });
+    vi.mocked(projectApi.getLastViewed).mockResolvedValueOnce(project);
+    vi.mocked(dataApi.load).mockResolvedValueOnce({ project, diagrams, mapVersions: { 'map-delete-selection': 0 } });
+    vi.mocked(collaborationApi.getMapLock).mockImplementation(async (_projectId, mapId) => serverLocks.get(mapId) ?? null);
+    vi.mocked(collaborationApi.acquireMapLock).mockImplementation(async (projectId, mapId, clientInstanceId) => {
+      const serverLock = {
+        projectId,
+        mapId,
+        clientInstanceId,
+        lockToken: `token-${mapId}`,
+        holder: { id: 'user-delete', email: 'delete@example.com', name: 'Delete Owner' },
+        acquiredAt: '2026-07-29T00:00:00Z',
+        expiresAt: '2026-07-29T00:01:30Z',
+        version: 1,
+      };
+      serverLocks.set(mapId, serverLock);
+      return serverLock;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Lock & Edit' }));
+    expect(await screen.findByRole('button', { name: 'Unlock' })).toBeInTheDocument();
+    const canvas = mockAppCanvasCoordinates();
+    const scrollArea = screen.getByTestId('canvas-scroll-area');
+
+    fireEvent.mouseDown(canvas, { button: 0, clientX: 50, clientY: 80 });
+    fireEvent.mouseMove(scrollArea, { clientX: 360, clientY: 180 });
+    fireEvent.mouseUp(scrollArea, { clientX: 360, clientY: 180 });
+    fireEvent.contextMenu(screen.getByTestId('process-node-node-delete-b'), { clientX: 300, clientY: 120 });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(screen.queryByTestId('process-node-node-delete-a')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('process-node-node-delete-b')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('link-stroke-link-delete-selection')).not.toBeInTheDocument();
+  });
+
+  it('releases the owned lock before deleting a duplicated Process Map', async () => {
+    const project = { id: 'project-duplicate', name: 'Duplicate Project', customer: 'Customer', startDate: '2026-01-01', endDate: '2026-12-31', myRole: 'OWNER' as const };
+    const diagrams = [
+      { ID: 'map-1', NAME: 'Primary Map', DESCRIPTION: '', NODES: [], LINKS: [], ROLES: [], PHASES: [], PAPER_SIZE: 'A4' as const },
+      { ID: 'map-2', NAME: 'Secondary Map', DESCRIPTION: '', NODES: [], LINKS: [], ROLES: [], PHASES: [], PAPER_SIZE: 'A4' as const },
+    ];
+    const serverLocks = new Map<string, NonNullable<Awaited<ReturnType<typeof collaborationApi.getMapLock>>>>();
+    let duplicatedMapId = '';
+    vi.mocked(collaborationApi.releaseMapLock).mockClear();
+    vi.mocked(collaborationApi.deleteMap).mockClear();
+    vi.mocked(authApi.me).mockResolvedValueOnce({ id: 'user-1', email: 'owner@example.com', name: 'Owner' });
+    vi.mocked(projectApi.getLastViewed).mockResolvedValueOnce(project);
+    vi.mocked(dataApi.load).mockResolvedValueOnce({ project, diagrams, mapVersions: { 'map-1': 0, 'map-2': 0 } });
+    vi.mocked(collaborationApi.getMapLock).mockImplementation(async (_projectId, mapId) => serverLocks.get(mapId) ?? null);
+    vi.mocked(collaborationApi.createMap).mockImplementation(async (_projectId, diagram) => {
+      duplicatedMapId = diagram.ID;
+      return { diagram, version: 0 };
+    });
+    vi.mocked(collaborationApi.acquireMapLock).mockImplementation(async (projectId, mapId, clientInstanceId) => {
+      const serverLock = {
+        projectId,
+        mapId,
+        clientInstanceId,
+        lockToken: `token-${mapId}`,
+        holder: { id: 'user-1', email: 'owner@example.com', name: 'Owner' },
+        acquiredAt: '2026-07-29T00:00:00Z',
+        expiresAt: '2026-07-29T00:01:30Z',
+        version: 1,
+      };
+      serverLocks.set(mapId, serverLock);
+      return serverLock;
+    });
+    vi.mocked(collaborationApi.releaseMapLock).mockImplementation(async (_projectId, mapId) => {
+      serverLocks.delete(mapId);
+    });
+    vi.mocked(collaborationApi.deleteMap).mockResolvedValue(undefined);
+    const confirmDelete = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    render(<App />);
+    await screen.findByRole('group', { name: /Page 1: Primary Map/ });
+    fireEvent.click(screen.getByRole('button', { name: 'Lock & Edit' }));
+    expect(await screen.findByRole('button', { name: 'Unlock' })).toBeInTheDocument();
+    expect(await screen.findByText('You hold the active map lock')).toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByRole('group', { name: /Page 1: Primary Map/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Duplicate' }));
+
+    const duplicatedPage = await screen.findByRole('group', { name: /Primary Map \(Copy\)/ });
+    expect(await screen.findByRole('button', { name: 'Unlock' })).toBeInTheDocument();
+    fireEvent.contextMenu(duplicatedPage);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(collaborationApi.deleteMap).toHaveBeenCalledWith('project-duplicate', duplicatedMapId));
+    expect(collaborationApi.releaseMapLock).toHaveBeenCalledWith(
+      'project-duplicate',
+      duplicatedMapId,
+      expect.any(String),
+      `token-${duplicatedMapId}`,
+    );
+    expect(vi.mocked(collaborationApi.releaseMapLock).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(collaborationApi.deleteMap).mock.invocationCallOrder[0]);
+    expect(screen.queryByRole('group', { name: /Primary Map \(Copy\)/ })).not.toBeInTheDocument();
+    confirmDelete.mockRestore();
   });
 });

@@ -33,8 +33,8 @@ import { getProcessMapUpdateNotice, replaceRefreshedProcessMap } from './utils/p
 import { serializeSvgForExport } from './utils/svgExport';
 import { buildObjectLibraryItems, diagramContainsObject } from './utils/objectLibrary';
 import { applySharedMapNameStyle, getMapNameContentOffset, getMapNameStyle } from './utils/mapNameStyle';
+import { generateId } from './utils/id';
 
-const generateId = (prefix: string) => `${prefix}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 const PHASE_HEADER_SEGMENT_ID = '__PHASE_HEADER__';
 
 type ObjectColorMemory = Pick<NodeData,
@@ -42,6 +42,22 @@ type ObjectColorMemory = Pick<NodeData,
   | 'PROCESS_ID_FILL_COLOR' | 'PROCESS_ID_TEXT_COLOR'
   | 'NAME_FILL_COLOR' | 'NAME_TEXT_COLOR'
 >;
+
+/** Removes persisted audit timestamps when an Object becomes a newly created copy. */
+function withoutNodeAuditTimestamps(node: NodeData): NodeData {
+  return Object.fromEntries(
+    Object.entries(node).filter(([key]) => key !== 'CREATED_AT' && key !== 'UPDATED_AT'),
+  ) as NodeData;
+}
+
+/** Removes a complete Object selection and every connector attached to that selection. */
+function removeNodesById(diagram: DiagramData, nodeIds: Iterable<string>): Pick<DiagramData, 'NODES' | 'LINKS'> {
+  const deletedNodeIds = new Set(nodeIds);
+  return {
+    NODES: diagram.NODES.filter(node => !deletedNodeIds.has(node.ID)),
+    LINKS: diagram.LINKS.filter(link => !deletedNodeIds.has(link.SOURCE_ID) && !deletedNodeIds.has(link.TARGET_ID)),
+  };
+}
 
 /** Returns roles with every rendered leaf lane evenly filling the available paper height. */
 function distributeRoleHeights(roles: Role[], availableHeight: number): Role[] {
@@ -1251,6 +1267,20 @@ export default function App() {
         if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) return;
         if (isMapReadOnly) return;
 
+        if ((e.key === 'Delete' || e.key === 'Backspace') && selectedNodeIds.size > 0) {
+            e.preventDefault();
+            updateDiagram(removeNodesById(activeDiagram, selectedNodeIds));
+            setSelectedNodeIds(new Set());
+            setSelectedLinkIds(new Set());
+            return;
+        }
+        if ((e.key === 'Delete' || e.key === 'Backspace') && selectedLinkIds.size > 0) {
+            e.preventDefault();
+            updateDiagram({ LINKS: activeDiagram.LINKS.filter(link => !selectedLinkIds.has(link.ID)) });
+            setSelectedLinkIds(new Set());
+            return;
+        }
+
         if (selectedLinkIds.size === 1) {
             const linkId = Array.from(selectedLinkIds)[0];
             const link = activeDiagram.LINKS.find(l => l.ID === linkId);
@@ -1347,6 +1377,7 @@ export default function App() {
       setDiagrams(current => current.map(diagram => ({ ...diagram, MAP_NAME_STYLE: { ...shared } })));
   };
 
+  /** Duplicates a complete Process Map with fresh aggregate identifiers. */
   const duplicateDiagram = async (diagramId: string) => {
       const sourceDiagram = diagrams.find(d => d.ID === diagramId);
       if (!sourceDiagram) return;
@@ -1354,7 +1385,11 @@ export default function App() {
       const newId = generateId('map');
       const idMap = new Map<string, string>();
       
-      const newNodes = sourceDiagram.NODES.map(n => { const nid = generateId('node'); idMap.set(n.ID, nid); return { ...n, ID: nid }; });
+      const newNodes = sourceDiagram.NODES.map(node => {
+          const nodeId = generateId('node');
+          idMap.set(node.ID, nodeId);
+          return { ...withoutNodeAuditTimestamps(node), ID: nodeId };
+      });
       newNodes.forEach(n => { if (n.PARENT_ID && idMap.has(n.PARENT_ID)) n.PARENT_ID = idMap.get(n.PARENT_ID)!; });
 
       const newRoles = sourceDiagram.ROLES.map(r => { const rid = generateId('role'); idMap.set(r.ID, rid); return { ...r, ID: rid }; });
@@ -1408,6 +1443,7 @@ export default function App() {
       }
   };
 
+  /** Deletes one Process Map after releasing a lock owned by this browser tab. */
   const deleteDiagram = async (id: string) => {
       if (diagrams.length <= 1) { alert("Cannot delete the only remaining Process Map."); return; }
       if (user) {
@@ -1415,7 +1451,19 @@ export default function App() {
               showToast('서버 프로젝트를 불러온 후 Map을 삭제할 수 있습니다.', 'warning');
               return;
           }
+          const targetLock = mapLocks[id];
+          const ownsTargetLock = Boolean(
+              targetLock
+              && targetLock.holder.id === user.id
+              && targetLock.clientInstanceId === clientSessionId
+              && targetLock.lockToken,
+          );
           try {
+              if (ownsTargetLock && targetLock?.lockToken) {
+                  await collaborationApi.releaseMapLock(projectInfo.id, id, clientSessionId, targetLock.lockToken);
+                  forgetOwnedMapLock(projectInfo.id, id);
+                  updateMapLock(id, null);
+              }
               await collaborationApi.deleteMap(projectInfo.id, id);
           } catch (error) {
               showToast(getApiErrorMessage(error, 'Process Map을 삭제하지 못했습니다.'), 'error');
@@ -1878,17 +1926,74 @@ export default function App() {
     updateDiagram({ NODES: newNodes });
   };
 
+  /** Copies the selected object subtrees and begins dragging only their visible roots. */
+  const copyNodesForDrag = (nodeIds: string[], deltaX: number, deltaY: number) => {
+    const selectedIds = new Set(nodeIds);
+    const copiedIds = new Set(selectedIds);
+    let foundDescendant = true;
+
+    while (foundDescendant) {
+      foundDescendant = false;
+      activeDiagram.NODES.forEach(node => {
+        if (node.PARENT_ID && copiedIds.has(node.PARENT_ID) && !copiedIds.has(node.ID)) {
+          copiedIds.add(node.ID);
+          foundDescendant = true;
+        }
+      });
+    }
+
+    const idMap = new Map<string, string>();
+    activeDiagram.NODES.forEach(node => {
+      if (copiedIds.has(node.ID)) idMap.set(node.ID, generateId('node'));
+    });
+    const copiedRootIds = new Set(
+      nodeIds.map(nodeId => idMap.get(nodeId)).filter((nodeId): nodeId is string => Boolean(nodeId)),
+    );
+
+    const copiedNodes = activeDiagram.NODES
+      .filter(node => copiedIds.has(node.ID))
+      .map(node => {
+        const isVisibleRoot = selectedIds.has(node.ID);
+        return {
+          ...withoutNodeAuditTimestamps(node),
+          ID: idMap.get(node.ID)!,
+          PARENT_ID: node.PARENT_ID && idMap.has(node.PARENT_ID) ? idMap.get(node.PARENT_ID)! : node.PARENT_ID,
+          X: isVisibleRoot ? node.X + deltaX : node.X,
+          Y: isVisibleRoot ? node.Y + deltaY : node.Y,
+        };
+      });
+
+    const copiedLinks = activeDiagram.LINKS
+      .filter(link => copiedIds.has(link.SOURCE_ID) && copiedIds.has(link.TARGET_ID))
+      .map(link => ({
+        ...link,
+        ID: generateId('link'),
+        SOURCE_ID: idMap.get(link.SOURCE_ID)!,
+        TARGET_ID: idMap.get(link.TARGET_ID)!,
+        PARENT_ID: link.PARENT_ID && idMap.has(link.PARENT_ID) ? idMap.get(link.PARENT_ID)! : link.PARENT_ID,
+      }));
+
+    const copiedRootNodes = copiedNodes.filter(node => copiedRootIds.has(node.ID));
+    updateDiagram({
+      NODES: [...activeDiagram.NODES, ...copiedNodes],
+      LINKS: [...activeDiagram.LINKS, ...copiedLinks],
+    });
+    setSelectedNodeIds(new Set(copiedRootNodes.map(node => node.ID)));
+    setSelectedLinkIds(new Set());
+    return copiedRootNodes.map(node => ({ id: node.ID, x: node.X, y: node.Y }));
+  };
+
   const resizeNode = (id: string, x: number, y: number, width: number, height: number) => {
       updateNode(id, { X: x, Y: y, WIDTH: width, HEIGHT: height });
   };
 
-  const deleteNode = (id: string) => {
-      const remainingNodes = activeDiagram.NODES.filter(n => n.ID !== id);
-      const remainingLinks = activeDiagram.LINKS.filter(l => l.SOURCE_ID !== id && l.TARGET_ID !== id);
-      updateDiagram({ NODES: remainingNodes, LINKS: remainingLinks });
+  /** Deletes every requested Object in one immutable Diagram update. */
+  const deleteNodes = (ids: Iterable<string>) => {
+      updateDiagram(removeNodesById(activeDiagram, ids));
       setSelectedNodeIds(new Set());
+      setSelectedLinkIds(new Set());
   };
-  
+
   const ungroupNode = (id: string) => {
       const node = activeDiagram.NODES.find(n => n.ID === id);
       if (node && node.PARENT_ID) {
@@ -2384,11 +2489,22 @@ export default function App() {
                         });
                       }
                       items.push({ separator: true, label: '', onClick: () => {} });
-                      items.push({ label: 'Delete', danger: true, onClick: () => deleteNode(node.ID) });
+                      items.push({
+                        label: 'Delete',
+                        danger: true,
+                        onClick: () => deleteNodes(selectedNodeIds.has(node.ID) ? selectedNodeIds : [node.ID]),
+                      });
                       if (isGroupChild) { items.push({ label: 'Ungroup (Remove from Parent)', onClick: () => ungroupNode(node.ID) }); }
                       break;
                   case NodeType.START: case NodeType.END:
-                      addColorOptions(); items.push({ separator: true, label: '', onClick: () => {} }); items.push({ label: 'Delete', danger: true, onClick: () => deleteNode(node.ID) }); break;
+                      addColorOptions();
+                      items.push({ separator: true, label: '', onClick: () => {} });
+                      items.push({
+                        label: 'Delete',
+                        danger: true,
+                        onClick: () => deleteNodes(selectedNodeIds.has(node.ID) ? selectedNodeIds : [node.ID]),
+                      });
+                      break;
               }
           }
       } else if (targetType === 'LINK' && targetId) {
@@ -2642,7 +2758,7 @@ export default function App() {
           mapNameStyle={getMapNameStyle(activeDiagram.MAP_NAME_STYLE)}
           nodes={activeDiagram.NODES} links={activeDiagram.LINKS} roles={activeDiagram.ROLES} phases={visiblePhases} phaseHeight={activeDiagram.PHASE_HEIGHT || DEFAULT_PHASE_HEIGHT} paperSize={activeDiagram.PAPER_SIZE || DEFAULT_PAPER_SIZE} hideProcessIds={activeDiagram.HIDE_PROCESS_IDS}
           viewStack={viewStack} currentViewId={currentViewId} toolMode={toolMode} selectedNodeIds={selectedNodeIds} selectedLinkIds={selectedLinkIds} 
-          onNodesMove={moveNodes} onNodeResize={resizeNode} onRoleResize={handleRoleResize} onRoleReorder={reorderRoles} onPhaseResize={handlePhaseResize} onPhaseHeightChange={handlePhaseHeightChange} onPaperSizeChange={handlePaperSizeChange}
+          onNodesMove={moveNodes} onCopyNodesForDrag={copyNodesForDrag} onNodeResize={resizeNode} onRoleResize={handleRoleResize} onRoleReorder={reorderRoles} onPhaseResize={handlePhaseResize} onPhaseHeightChange={handlePhaseHeightChange} onPaperSizeChange={handlePaperSizeChange}
           onAddLink={addLink} onUpdateLink={updateLink} onUpdateNode={updateNode} onSelectionChange={(n, l) => { 
               setSelectedNodeIds(new Set(n)); 
               setSelectedLinkIds(new Set(l)); 
@@ -2693,7 +2809,7 @@ export default function App() {
             onUpdateMapNameStyle={updateSharedMapNameStyle}
             canEditMapName={projectRole === 'OWNER' && !isMapReadOnly}
             onDelete={() => { 
-                if (selectedNodeIds.size > 0) selectedNodeIds.forEach(id => deleteNode(id)); 
+                if (selectedNodeIds.size > 0) deleteNodes(selectedNodeIds);
                 else if (selectedLinkIds.size > 0) selectedLinkIds.forEach(id => deleteLink(id)); 
                 else if (selectedPhaseId) { deletePhase(selectedPhaseId); setSelectedPhaseId(null); }
                 else if (selectedRoleId) { deleteRole(selectedRoleId); setSelectedRoleId(null); }

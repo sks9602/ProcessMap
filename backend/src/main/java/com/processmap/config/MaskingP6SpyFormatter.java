@@ -17,7 +17,7 @@ public class MaskingP6SpyFormatter implements MessageFormattingStrategy {
         String upper = sql == null ? "" : sql.toUpperCase();
         boolean sensitive = upper.contains("PRCM_USER") || upper.contains("PRCM_AUTH_SESSION")
                 || upper.contains("PRCM_REFRESH_TOKEN") || upper.contains("PRCM_PROJECT_SHARE_CODE")
-                || upper.contains("PROJECT_SHARE_ID") || upper.contains("PRCM_PASSWORD_HASH");
+                || upper.contains("PROJECT_SHARE_ID") || upper.contains("PWD");
         String safeSql = sensitive ? "[SENSITIVE SQL REDACTED]" : sql;
         // 2. Retain timing and category metadata useful for local diagnostics.
         return "p6spy | " + elapsed + "ms | " + category + " | " + safeSql;

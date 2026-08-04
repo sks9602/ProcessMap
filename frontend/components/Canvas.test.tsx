@@ -10,7 +10,7 @@ const circularNodes: NodeData[] = [
 ];
 
 /** Renders a minimal Process Map canvas for visual-object behavior tests. */
-function renderCanvas(nodes: NodeData[] = circularNodes, phases: Phase[] = [], links: LinkData[] = [], selectedLinkIds = new Set<string>(), hideProcessIds = false, needsRefresh = false, onRefresh = vi.fn(), mapNameStyle?: MapNameStyle, onMapNameStyleChange = vi.fn(), canDragMapName = false, onNodeResize = vi.fn(), selectedNodeIds = new Set<string>()) {
+function renderCanvas(nodes: NodeData[] = circularNodes, phases: Phase[] = [], links: LinkData[] = [], selectedLinkIds = new Set<string>(), hideProcessIds = false, needsRefresh = false, onRefresh = vi.fn(), mapNameStyle?: MapNameStyle, onMapNameStyleChange = vi.fn(), canDragMapName = false, onNodeResize = vi.fn(), selectedNodeIds = new Set<string>(), onCopyNodesForDrag = vi.fn()) {
   return render(
     <Canvas
       mapName="Test Map"
@@ -28,6 +28,7 @@ function renderCanvas(nodes: NodeData[] = circularNodes, phases: Phase[] = [], l
       selectedNodeIds={selectedNodeIds}
       selectedLinkIds={selectedLinkIds}
       onNodesMove={vi.fn()}
+      onCopyNodesForDrag={onCopyNodesForDrag}
       onNodeResize={onNodeResize}
       onRoleResize={vi.fn()}
       onRoleReorder={vi.fn()}
@@ -153,6 +154,58 @@ describe('Canvas circular objects and role resizer', () => {
     fireEvent.mouseMove(screen.getByTestId('canvas-scroll-area'), { clientX: 230, clientY: 145, ctrlKey: true });
 
     expect(onNodeResize).toHaveBeenLastCalledWith('unit-resize', 90, 75, 140, 70);
+  });
+
+  it('copies an already selected Object only after its body is dragged with Ctrl', () => {
+    const unit: NodeData = {
+      ID: 'unit-copy-source', TYPE: NodeType.UNIT_PROCESS, PARENT_ID: null, LABEL: 'Unit',
+      X: 100, Y: 80, WIDTH: 120, HEIGHT: 60,
+    };
+    const onCopyNodesForDrag = vi.fn().mockReturnValue([
+      { id: 'unit-copy-result', x: 105, y: 80 },
+    ]);
+    renderCanvas(
+      [unit], [], [], new Set(), false, false, vi.fn(), undefined, vi.fn(), false,
+      vi.fn(), new Set([unit.ID]), onCopyNodesForDrag,
+    );
+    mockCanvasCoordinates();
+
+    fireEvent.mouseDown(screen.getByTestId('process-node-unit-copy-source'), {
+      button: 0, clientX: 150, clientY: 100, ctrlKey: true,
+    });
+    expect(onCopyNodesForDrag).not.toHaveBeenCalled();
+
+    fireEvent.mouseMove(screen.getByTestId('canvas-scroll-area'), {
+      clientX: 152, clientY: 100,
+    });
+    expect(onCopyNodesForDrag).not.toHaveBeenCalled();
+
+    fireEvent.mouseMove(screen.getByTestId('canvas-scroll-area'), {
+      clientX: 155, clientY: 100,
+    });
+    expect(onCopyNodesForDrag).toHaveBeenCalledWith(['unit-copy-source'], 5, 0);
+  });
+
+  it('moves an already selected Object without copying when Ctrl is not pressed', () => {
+    const unit: NodeData = {
+      ID: 'unit-move-source', TYPE: NodeType.UNIT_PROCESS, PARENT_ID: null, LABEL: 'Unit',
+      X: 100, Y: 80, WIDTH: 120, HEIGHT: 60,
+    };
+    const onCopyNodesForDrag = vi.fn();
+    renderCanvas(
+      [unit], [], [], new Set(), false, false, vi.fn(), undefined, vi.fn(), false,
+      vi.fn(), new Set([unit.ID]), onCopyNodesForDrag,
+    );
+    mockCanvasCoordinates();
+
+    fireEvent.mouseDown(screen.getByTestId('process-node-unit-move-source'), {
+      button: 0, clientX: 150, clientY: 100,
+    });
+    fireEvent.mouseMove(screen.getByTestId('canvas-scroll-area'), {
+      clientX: 155, clientY: 100,
+    });
+
+    expect(onCopyNodesForDrag).not.toHaveBeenCalled();
   });
 
   it('renders start and end objects with compact symbols', () => {

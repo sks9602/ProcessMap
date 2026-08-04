@@ -9,6 +9,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.processmap.auth.domain.AuthRecords.UserRecord;
+import com.processmap.auth.domain.AuthRecords.UsrAccountRecord;
 import com.processmap.auth.mapper.AuthMapper;
 import com.processmap.auth.dto.AuthModels.LoginRequest;
 import com.processmap.auth.dto.AuthModels.SignupRequest;
@@ -85,6 +86,38 @@ class AuthServiceImplTest {
         // 3. Verify onboarding receives the generated account identity.
         verify(projectService).ensureDefaultWorkspace(7,
                 "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8", "New User", null);
+    }
+
+    /** Creates the internal ProcessMap bridge only after a first-time USR login is verified. */
+    @Test
+    void loginCreatesInternalBridgeForVerifiedUsrAccount() {
+        // 1. Arrange a verified enterprise account without an internal ProcessMap identity.
+        AuthMapper mapper = mock(AuthMapper.class);
+        JwtService jwtService = mock(JwtService.class);
+        PasswordEncoder encoder = mock(PasswordEncoder.class);
+        ProjectService projectService = mock(ProjectService.class);
+        UsrAccountRecord account = new UsrAccountRecord(
+                "USR000000000000000000000000000000001",
+                "first.login@example.com", "First Login", "sha256", null, null, null);
+        UserRecord created = new UserRecord(
+                11, account.usrUid(), account.email(), account.userName(), account.passwordHash(), "ACTIVE", null);
+        when(mapper.selectUsrAccountByEmail(account.email())).thenReturn(account);
+        when(encoder.matches("Valid123!", account.passwordHash())).thenReturn(true);
+        when(mapper.selectUserByEmail(account.email())).thenReturn(null, created);
+        when(mapper.insertInternalUser(account.usrUid(), account.email(), account.userName(),
+                account.passwordHash())).thenReturn(1);
+        when(mapper.selectAuthSessionIdByFamily(anyString())).thenReturn(110L);
+        when(jwtService.issueAccessTokenWithMetadata(any())).thenReturn(
+                new IssuedAccessToken("access", "jti", Instant.now().plusSeconds(300)));
+        AuthServiceImpl service = new AuthServiceImpl(mapper, jwtService, encoder,
+                mock(RefreshFamilyRevocationService.class), projectService, 300, 3600);
+        // 2. Authenticate the enterprise account for the first time.
+        service.login(new LoginRequest(account.email(), "Valid123!", "client"), "test");
+        // 3. Verify the internal bridge and starter workspace were created for the selected USR identity.
+        verify(mapper).insertInternalUser(account.usrUid(), account.email(), account.userName(),
+                account.passwordHash());
+        verify(projectService).ensureDefaultWorkspace(
+                created.userId(), created.usrUid(), created.userName(), created.defaultProjectId());
     }
 
 }

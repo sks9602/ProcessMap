@@ -3,6 +3,7 @@ package com.processmap.config;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.processmap.exception.ApiError;
 import com.processmap.security.JwtAuthenticationFilter;
+import com.processmap.security.Sha256PasswordEncoder;
 import jakarta.servlet.http.HttpServletResponse;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -11,7 +12,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
@@ -19,7 +19,7 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
-/** Configures stateless JWT authorization, password hashing, and explicit browser origins. */
+/** Configures stateless JWT authorization, USR password hashing, and explicit browser origins. */
 @Configuration
 public class SecurityConfig {
     private final JwtAuthenticationFilter jwtFilter;
@@ -36,11 +36,11 @@ public class SecurityConfig {
         this.objectMapper = objectMapper;
     }
 
-    /** @return BCrypt password encoder */
+    /** @return encoder compatible with the unsalted SHA-256 USR.PWD policy */
     @Bean
     public PasswordEncoder passwordEncoder() {
-        // 1. Use an adaptive one-way password hash.
-        return new BCryptPasswordEncoder(12);
+        // 1. Use the enterprise USR.PWD lowercase SHA-256 hexadecimal policy.
+        return new Sha256PasswordEncoder();
     }
 
     /** @return configured HTTP security chain */

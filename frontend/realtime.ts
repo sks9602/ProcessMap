@@ -1,3 +1,5 @@
+import { WEBSOCKET_PATH } from './proxyConfig';
+
 export type RealtimeStatus = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING';
 
 export interface ProjectRealtimeEvent {
@@ -42,9 +44,9 @@ export function getJwtExpiryMs(token: string): number | null {
 }
 
 /** Builds the same-origin STOMP WebSocket endpoint for the current page protocol. */
-function getBrokerUrl(): string {
+export function getBrokerUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
+  return `${protocol}//${window.location.host}${WEBSOCKET_PATH}`;
 }
 
 /** Creates one STOMP 1.2 text frame with a null terminator. */

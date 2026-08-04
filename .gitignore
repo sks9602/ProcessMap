@@ -10,3 +10,4 @@ dbms.md
 # Runtime output and local diagnostics.
 logs/
 *.log
+.vite/

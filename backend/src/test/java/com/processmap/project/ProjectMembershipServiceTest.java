@@ -141,4 +141,22 @@ class ProjectMembershipServiceTest {
         verify(mapper).updateLastViewedProject(eq(7L), anyString());
         verify(mapper).updateUsrDefaultProject(eq(7L), anyString());
     }
+
+    /** Reactivates a legacy default-project membership whose ProcessMap status is null. */
+    @Test
+    void reactivatesNullStatusDefaultMembership() {
+        // 1. Arrange an active default project with one legacy membership lacking ProcessMap status.
+        when(mapper.selectProjectIdForUpdate(PROJECT_ID)).thenReturn(PROJECT_ID);
+        when(mapper.selectMemberAnyStatus(PROJECT_ID, 7L)).thenReturn(
+                new MemberRecord(70, PROJECT_ID, 7L, "user@example.com", "User", null, null));
+        when(mapper.selectDefaultProjectRole(PROJECT_ID, "USR-LEGACY")).thenReturn("ADMIN");
+        when(mapper.reactivateMember(PROJECT_ID, 7L, "ADMIN", 7L)).thenReturn(1);
+        when(mapper.updateLastViewedProject(7L, PROJECT_ID)).thenReturn(1);
+        when(mapper.updateUsrDefaultProject(7L, PROJECT_ID)).thenReturn(1);
+        // 2. Repair the verified user's legacy default workspace.
+        service.ensureDefaultWorkspace(7L, "USR-LEGACY", "User", PROJECT_ID);
+        // 3. Verify the existing membership is reactivated and the project receives a starter map if needed.
+        verify(mapper).reactivateMember(PROJECT_ID, 7L, "ADMIN", 7L);
+        verify(mapper).insertDefaultProcessMapIfMissing(PROJECT_ID, 7L);
+    }
 }

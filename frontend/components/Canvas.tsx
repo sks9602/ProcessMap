@@ -29,6 +29,7 @@ interface CanvasProps {
   selectedLinkIds: Set<string>;
   
   onNodesMove: (updates: { id: string, x: number, y: number }[]) => void;
+  onCopyNodesForDrag?: (nodeIds: string[], deltaX: number, deltaY: number) => { id: string, x: number, y: number }[];
   onNodeResize: (id: string, x: number, y: number, width: number, height: number) => void;
   onRoleResize: (id: string, newHeight: number) => void;
   onRoleReorder: (draggedRoleId: string, targetRoleId: string) => void;
@@ -131,6 +132,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   selectedNodeIds,
   selectedLinkIds,
   onNodesMove,
+  onCopyNodesForDrag,
   onNodeResize,
   onRoleResize,
   onRoleReorder,
@@ -172,7 +174,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [hoveredLinkId, setHoveredLinkId] = useState<string | null>(null);
   const [isMapNameSelected, setIsMapNameSelected] = useState(false);
   const [dragState, setDragState] = useState<{
-    type: 'NODE' | 'MAP_NAME' | 'MAP_NAME_RESIZE' | 'ROLE_BORDER' | 'ROLE_HEADER' | 'PHASE_BORDER' | 'PHASE_HEIGHT' | 'SELECTION_BOX' | 'CONNECTING' | 'LINK_ANCHOR' | 'LINK_SEGMENT' | 'RESIZE' | 'DIVISION_HEADER' | 'DIVISION_HEADER_RESIZE' | null;
+    type: 'NODE' | 'NODE_COPY_PENDING' | 'MAP_NAME' | 'MAP_NAME_RESIZE' | 'ROLE_BORDER' | 'ROLE_HEADER' | 'PHASE_BORDER' | 'PHASE_HEIGHT' | 'SELECTION_BOX' | 'CONNECTING' | 'LINK_ANCHOR' | 'LINK_SEGMENT' | 'RESIZE' | 'DIVISION_HEADER' | 'DIVISION_HEADER_RESIZE' | null;
     targetId?: string; 
     handleType?: string; 
     startX: number;
@@ -536,7 +538,10 @@ export const Canvas: React.FC<CanvasProps> = ({
       } else {
         const alreadySelected = selectedNodeIds.has(clickedNode.ID);
         let newSelection = new Set(selectedNodeIds);
-        if (e.ctrlKey) {
+        const isCopyGesturePending = alreadySelected && e.ctrlKey;
+        if (isCopyGesturePending) {
+            newSelection = new Set(selectedNodeIds);
+        } else if (e.ctrlKey) {
             if (alreadySelected) newSelection.delete(clickedNode.ID);
             else newSelection.add(clickedNode.ID);
         } else {
@@ -545,11 +550,12 @@ export const Canvas: React.FC<CanvasProps> = ({
         onSelectionChange(Array.from(newSelection), []);
         if (newSelection.has(clickedNode.ID)) {
             setDragState({
-            type: 'NODE',
+            type: isCopyGesturePending ? 'NODE_COPY_PENDING' : 'NODE',
             targetId: clickedNode.ID, 
             startX: svgP.x,
             startY: svgP.y,
             initialData: { 
+                toggleOffOnClick: isCopyGesturePending,
                 nodes: Array.from(newSelection).map(id => {
                     // CRITICAL: Use `nodes` (source of truth) instead of `visibleNodes` for initial position.
                     // This prevents double-offsetting when `visibleNodes` has visual transforms (like Y-shift for hidden IDs).
@@ -623,6 +629,24 @@ export const Canvas: React.FC<CanvasProps> = ({
         WIDTH: resized.width,
         HEIGHT: resized.height,
       });
+    } else if (dragState.type === 'NODE_COPY_PENDING' && dragState.initialData) {
+      if (Math.hypot(dx, dy) < 3) return;
+      const copiedNodes = onCopyNodesForDrag?.(
+        dragState.initialData.nodes.map((item: { id: string }) => item.id),
+        dx,
+        dy,
+      ) ?? [];
+      if (copiedNodes.length > 0) {
+        setDragState({
+          type: 'NODE',
+          targetId: copiedNodes[0].id,
+          startX: svgP.x,
+          startY: svgP.y,
+          initialData: { nodes: copiedNodes },
+        });
+      } else {
+        setDragState(previous => ({ ...previous, type: 'NODE' }));
+      }
     } else if (dragState.type === 'NODE' && dragState.initialData) {
       const rawUpdates = dragState.initialData.nodes.map((item: any) => ({
           id: item.id,
@@ -766,6 +790,10 @@ export const Canvas: React.FC<CanvasProps> = ({
         let newSelection = new Set(selectedNodeIds);
         if (!e.ctrlKey) newSelection.clear();
         containedNodes.forEach(n => newSelection.add(n.ID));
+        onSelectionChange(Array.from(newSelection), []);
+    } else if (dragState.type === 'NODE_COPY_PENDING' && dragState.targetId && dragState.initialData?.toggleOffOnClick) {
+        const newSelection = new Set(selectedNodeIds);
+        newSelection.delete(dragState.targetId);
         onSelectionChange(Array.from(newSelection), []);
     } else if (dragState.type === 'ROLE_HEADER' && dragState.targetId) {
          for (const item of calculatedRoleLayout) {
@@ -1004,7 +1032,7 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   /** Shows the exact paper center while movable objects or the Map Name are being dragged. */
   const renderDragCenterGuides = () => {
-    if (dragState.type !== 'NODE' && dragState.type !== 'MAP_NAME') return null;
+    if (dragState.type !== 'NODE' && dragState.type !== 'NODE_COPY_PENDING' && dragState.type !== 'MAP_NAME') return null;
     return (
       <g data-testid="drag-center-guides" data-export-exclude="true" pointerEvents="none">
         <line

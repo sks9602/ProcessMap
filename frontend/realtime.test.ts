@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createProjectRealtimeClient } from './realtime';
+import { createProjectRealtimeClient, getBrokerUrl } from './realtime';
 
 const NativeWebSocket = globalThis.WebSocket;
 
@@ -51,6 +51,10 @@ afterEach(() => {
 });
 
 describe('project realtime STOMP client', () => {
+  it('uses the shared application context path for the broker endpoint', () => {
+    expect(getBrokerUrl()).toBe(`${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/prcm/ws`);
+  });
+
   it('authorizes CONNECT, subscribes, publishes changes, and deduplicates events', () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
     const onEvent = vi.fn();

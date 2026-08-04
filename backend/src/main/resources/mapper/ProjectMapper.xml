@@ -283,8 +283,11 @@
     SELECT /* com.processmap.project.mapper.ProjectMapper.selectUserIdentityByEmail */ PU.USER_ID, PU.EMAIL, PU.USER_NAME
       FROM PRCM_USER PU
       JOIN USR U ON U.USR_UID=PU.USR_UID
-     WHERE 1 = 1 AND U.LOGIN_ID=#{email} AND U.PRCM_PASSWORD_HASH IS NOT NULL
-       AND PU.USER_STATUS_CODE='ACTIVE'
+     WHERE 1 = 1
+       AND U.LOGIN_ID = #{email}
+       AND U.PWD IS NOT NULL
+       AND TRIM(U.PWD) &lt;&gt; ''
+       AND PU.USER_STATUS_CODE = 'ACTIVE'
   </select>
   <!-- OWNER가 지정한 사용자의 프로젝트 참여 활성화 -->
   <insert id="upsertDirectMember">
@@ -313,8 +316,10 @@
        SET UPM.PRCM_MEMBER_ROLE_CODE=#{roleCode}, UPM.PRCM_MEMBER_STATUS_CODE='ACTIVE',
            UPM.PRCM_JOINED_AT=UTC_TIMESTAMP(6), UPM.LAST_UPD_DT=UTC_TIMESTAMP(),
            UPM.LAST_UPD_USR_UID=PA.USR_UID
-     WHERE 1 = 1 AND UPM.PROJECT_ID=#{projectId} AND PU.USER_ID=#{userId}
-       AND UPM.PRCM_MEMBER_STATUS_CODE&lt;&gt;'ACTIVE'
+     WHERE 1 = 1
+       AND UPM.PROJECT_ID = #{projectId}
+       AND PU.USER_ID = #{userId}
+       AND (UPM.PRCM_MEMBER_STATUS_CODE IS NULL OR UPM.PRCM_MEMBER_STATUS_CODE &lt;&gt; 'ACTIVE')
   </update>
   <!-- 프로젝트 참여자 역할 수정 -->
   <update id="updateMemberRole">

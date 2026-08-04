@@ -10,8 +10,9 @@ import {
   ProjectShareCode,
 } from './types';
 import { getClientInstanceId } from './clientInstance';
+import { API_BASE_PATH } from './proxyConfig';
 
-const API_BASE_URL = '/api';
+const API_BASE_URL = API_BASE_PATH;
 let accessToken: string | null = null;
 let refreshPromise: Promise<string> | null = null;
 

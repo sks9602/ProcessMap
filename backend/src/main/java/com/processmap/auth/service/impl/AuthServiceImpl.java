@@ -98,8 +98,8 @@ public class AuthServiceImpl implements AuthService {
         // 5. Reuse an unlinked legacy internal user when possible; otherwise create the bridge row.
         mapper.linkInternalUserByEmail(usrUid, email, userName, passwordHash);
         UserRecord linked = mapper.selectUserByEmail(email);
-        if (linked == null && mapper.insertInternalUser(usrUid, email, userName, passwordHash) != 1) {
-            throw new IllegalStateException("ProcessMap user link did not persist exactly one row");
+        if (linked == null && mapper.insertInternalUser(usrUid, email, userName, passwordHash) <= 0) {
+            throw new IllegalStateException("ProcessMap user link did not persist");
         }
         // 6. Reload the activated account identity for project onboarding and session issuance.
         UserRecord created = mapper.selectUserByEmail(email);
@@ -114,19 +114,50 @@ public class AuthServiceImpl implements AuthService {
     @Override
     @Transactional
     public AuthResult login(LoginRequest request, String userAgent) {
-        // 1. Query the normalized active account for credential verification.
+        // 1. Normalize the enterprise login identifier before credential lookup.
         String email = normalizeEmail(request.email());
-        // 2. Query the normalized active account for credential verification.
-        UserRecord user = mapper.selectUserByEmail(email);
-        // 2. Return one generic failure for missing and invalid credentials.
-        if (user == null || !passwordEncoder.matches(request.password(), user.passwordHash())) {
+        // 2. Select one deterministic USR credential when legacy duplicate login IDs exist.
+        UsrAccountRecord account = mapper.selectUsrAccountByEmail(email);
+        // 3. Return one generic failure for missing and invalid enterprise credentials.
+        if (account == null || !passwordEncoder.matches(request.password(), account.passwordHash())) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", "이메일 또는 비밀번호가 올바르지 않습니다.");
         }
-        // 3. Reconcile default membership and starter-map state before login completes.
+        // 4. Link the verified enterprise identity to the internal ProcessMap identity on first login.
+        UserRecord user = ensureInternalUser(account, email);
+        // 5. Reconcile default membership and starter-map state before login completes.
         projectService.ensureDefaultWorkspace(user.userId(), user.usrUid(), user.userName(),
                 user.defaultProjectId());
-        // 4. Issue a new independent authenticated session.
+        // 6. Issue a new independent authenticated session.
         return createSession(user, request.clientInstanceId(), userAgent);
+    }
+
+    /** Returns an active internal identity, creating its bridge only after USR password verification. */
+    private UserRecord ensureInternalUser(UsrAccountRecord account, String email) {
+        // 1. Reuse an already active internal identity without changing its enterprise bridge.
+        if (account.userId() != null && "ACTIVE".equals(account.userStatusCode())) {
+            // Query the complete active identity required for project and session creation.
+            UserRecord existing = mapper.selectUserByEmail(email);
+            if (existing != null) {
+                return existing;
+            }
+        }
+        // 2. Attach any unlinked legacy identity that already owns the normalized email.
+        mapper.linkInternalUserByEmail(account.usrUid(), email, account.userName(), account.passwordHash());
+        // Query whether the legacy bridge resolved the verified enterprise identity.
+        UserRecord linked = mapper.selectUserByEmail(email);
+        if (linked != null) {
+            return linked;
+        }
+        // 3. Upsert an active internal bridge so concurrent first logins remain idempotent.
+        if (mapper.insertInternalUser(account.usrUid(), email, account.userName(), account.passwordHash()) <= 0) {
+            throw new IllegalStateException("ProcessMap user link did not persist");
+        }
+        // 4. Reload and require the complete active identity before creating projects or sessions.
+        UserRecord created = mapper.selectUserByEmail(email);
+        if (created == null) {
+            throw new IllegalStateException("ProcessMap user link could not be reloaded");
+        }
+        return created;
     }
 
     /** {@inheritDoc} */

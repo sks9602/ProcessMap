@@ -13,11 +13,17 @@ import org.springframework.stereotype.Component;
 public class RefreshCookieService {
     private static final String REFRESH_COOKIE = "PRCM_REFRESH";
     private final boolean secure;
+    private final String cookiePath;
 
     /** Creates the cookie writer from deployment-specific transport policy. */
-    public RefreshCookieService(@Value("${processmap.auth.refresh-cookie-secure}") boolean secure) {
+    public RefreshCookieService(@Value("${processmap.auth.refresh-cookie-secure}") boolean secure,
+                                @Value("${server.servlet.context-path:/}") String contextPath) {
         // 1. Retain whether the current deployment requires HTTPS-only cookies.
         this.secure = secure;
+        // 2. Scope refresh credentials to the authentication API below the deployed context path.
+        String normalizedContextPath = contextPath == null || contextPath.isBlank() || "/".equals(contextPath)
+                ? "" : "/" + contextPath.replaceAll("^/+|/+$", "");
+        this.cookiePath = normalizedContextPath + "/api/auth";
     }
 
     /** Writes the opaque refresh value returned by a successful authentication flow. */
@@ -37,6 +43,6 @@ public class RefreshCookieService {
     private ResponseCookie build(String value, long maxAgeSeconds) {
         // 1. Restrict script access and cross-site transmission of refresh credentials.
         return ResponseCookie.from(REFRESH_COOKIE, value).httpOnly(true).secure(secure).sameSite("Lax")
-                .path("/api/auth").maxAge(Duration.ofSeconds(maxAgeSeconds)).build();
+                .path(cookiePath).maxAge(Duration.ofSeconds(maxAgeSeconds)).build();
     }
 }

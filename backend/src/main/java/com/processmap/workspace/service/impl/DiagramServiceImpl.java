@@ -102,18 +102,37 @@ public class DiagramServiceImpl implements DiagramService {
         validate(diagram);
         // 2. Lock project-wide ordering against concurrent map mutations.
         mapper.selectProjectIdForUpdate(projectId);
-        // 3. Query current ordering and insert new Process Map metadata.
+        // 3. Validate the requested insertion point against the current ordered map list.
+        List<MapRecord> existingMaps = mapper.selectMaps(projectId);
         int displayOrder = request.displayOrder();
+        if (displayOrder > existingMaps.size()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_MAP_ORDER",
+                    "The Process Map insertion position is outside the project map list.");
+        }
+        // 4. Move existing orders out of the unique-key range and reopen the requested position.
+        mapper.offsetMapOrders(projectId);
+        for (int index = 0; index < existingMaps.size(); index++) {
+            int reorderedIndex = index >= displayOrder ? index + 1 : index;
+            // 5. Reassign each existing map around the newly opened display position.
+            int updated = mapper.updateMapOrder(
+                    projectId, existingMaps.get(index).processMapKey(), reorderedIndex, user.userId());
+            if (updated != 1) {
+                throw new ApiException(HttpStatus.CONFLICT, "PROCESS_MAP_ORDER_CONFLICT",
+                        "The Process Map display order changed while the new map was being created.");
+            }
+        }
+        // 6. Build the new Process Map metadata for the now-vacant display position.
         MapRecord map = toMap(0, projectId, 0, displayOrder, diagram);
+        // 7. Insert the new Process Map after every existing unique order has been reassigned.
         mapper.insertMap(projectId, user.userId(), map);
-        // 3. Resolve the generated Process Map identifier by its project-scoped key.
+        // 8. Resolve the generated Process Map identifier by its project-scoped key.
         long processMapId = mapper.selectMapIdByKey(projectId, diagram.id());
-        // 4. Insert the normalized child graph in dependency order.
+        // 9. Insert the normalized child graph in dependency order.
         replaceChildren(processMapId, diagram);
-        // 5. Persist and queue the creation event after commit.
+        // 10. Persist and queue the creation event after commit.
         eventService.record(projectId, "PROCESS_MAP_CREATED", Long.toString(processMapId), user,
                 Map.of("mapName", diagram.name()));
-        // 6. Return the persisted aggregate.
+        // 11. Return the persisted aggregate.
         return get(user, projectId, diagram.id());
     }
 

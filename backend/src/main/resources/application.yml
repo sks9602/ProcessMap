@@ -16,6 +16,8 @@ spring:
 server:
   # Jenkins already occupies 8080 on the local workstation.
   port: ${SERVER_PORT:18084}
+  servlet:
+    context-path: ${SERVER_CONTEXT_PATH:/prcm}
   error:
     include-message: never
     include-stacktrace: never
